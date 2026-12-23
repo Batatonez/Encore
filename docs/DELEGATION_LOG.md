@@ -24,3 +24,9 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 | 2026-12-23 | v1: captura e reprodução (pynput) | 3 | `gpt-6.2-sol` | refeito (emergência, teclas estendidas) |
 | 2026-12-23 | v1: exe, CI e README | 1 | `gpt-6-luna` | refeito (versão das actions) |
 | 2026-12-23 | v1: teste com entrada real no Windows | 2 | `gpt-6-luna` | ok, achou bug nas setas |
+| 2026-12-23 | v1: interface | 3 | Opus | ok |
+| 2026-12-23 | v1: abrir o exe no build | 1 | `gpt-6-luna` | ok |
+| 2026-12-23 | Revisão do motor e da captura | 3 | Opus | ok, 17 achados |
+| 2026-12-23 | Revisão da interface | 3 | `gpt-6.2-sol` | ok, 11 achados |
+| 2026-12-23 | Correções do motor e da captura | 3 | `gpt-6.2-sol` | ok, 2 ajustes pelo `gpt-6-luna` |
+| 2026-12-23 | Correções da interface | 3 | Opus | ok, 1 ajuste pelo `gpt-6-luna` |
