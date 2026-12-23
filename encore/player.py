@@ -1,0 +1,114 @@
+"""Reprodução de macros com agendamento por tempo absoluto."""
+
+import time
+from dataclasses import replace
+from threading import TIMEOUT_MAX, Event as Signal, Lock, Thread, current_thread
+
+from .model import Event, Playback
+
+
+class Player:
+    def __init__(self, output, on_progress=None, on_finish=None):
+        self._output = output
+        self._on_progress = on_progress
+        self._on_finish = on_finish
+        self._lock = Lock()
+        self._thread: Thread | None = None
+        self._cancel = Signal()
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def play(self, events, playback: Playback) -> None:
+        while True:
+            with self._lock:
+                thread = self._thread
+                if thread is None or not thread.is_alive():
+                    self._cancel.clear()
+                    self._thread = Thread(
+                        target=self._run, args=(tuple(events), replace(playback)), daemon=True
+                    )
+                    self._thread.start()
+                    return
+                if not self._cancel.is_set() or thread is current_thread():
+                    raise RuntimeError("Reprodução já está ativa")
+            thread.join()
+
+    def stop(self) -> None:
+        self._cancel.set()
+
+    def wait(self, timeout=None) -> None:
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread is not current_thread():
+            thread.join(timeout)
+
+    def _wait_until(self, deadline: float) -> bool:
+        delay = deadline - time.perf_counter()
+        while delay > 0 and not self._cancel.is_set():
+            if delay > 0.02:
+                if self._cancel.wait(min(delay - 0.02, TIMEOUT_MAX)):
+                    return True
+            else:
+                time.sleep(min(delay, 0.001))
+            delay = deadline - time.perf_counter()
+        return self._cancel.is_set()
+
+    def _run(self, events: tuple[Event, ...], playback: Playback) -> None:
+        error = None
+        try:
+            if events:
+                self._repeat(events, playback)
+        except Exception as exc:
+            error = exc
+        finally:
+            if self._on_finish is not None:
+                self._on_finish(error)
+
+    def _repeat(self, events: tuple[Event, ...], playback: Playback) -> None:
+        deadline = (time.perf_counter() + playback.seconds
+                    if playback.mode == "time" else float("inf"))
+        cycle = 1
+        while not self._cancel.is_set() and time.perf_counter() < deadline:
+            started = time.perf_counter()
+            if self._on_progress is not None:
+                self._on_progress(cycle)
+            self._play_cycle(events, playback.speed, started, deadline)
+            if playback.mode == "count" and cycle >= playback.count:
+                return
+            if events[-1].t == 0 and playback.mode != "count":
+                self._wait_until(min(time.perf_counter() + 0.01, deadline))
+            cycle += 1
+
+    def _play_cycle(
+        self, events: tuple[Event, ...], speed: float, started: float, deadline: float
+    ) -> None:
+        held: dict[tuple[str, str], Event] = {}
+        error = None
+        try:
+            for event in events:
+                target = min(started + event.t / speed, deadline)
+                if self._wait_until(target) or time.perf_counter() >= deadline:
+                    break
+                if event.kind in ("key", "button"):
+                    control = (event.kind, event.key if event.kind == "key" else event.button)
+                    if event.pressed:
+                        held[control] = event
+                    self._output.send(event)
+                    if not event.pressed:
+                        held.pop(control, None)
+                else:
+                    self._output.send(event)
+        except Exception as exc:
+            error = exc
+        finally:
+            for event in reversed(held.values()):
+                try:
+                    self._output.send(replace(event, pressed=False))
+                except Exception as exc:
+                    if error is None:
+                        error = exc
+        if error is not None:
+            raise error

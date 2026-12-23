@@ -1,0 +1,149 @@
+import json
+import os
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import pytest
+
+from encore.model import Event, Profile, Settings, to_dict
+from encore.store import Store
+
+
+def test_default_folder(monkeypatch, tmp_path):
+    if os.name == "nt":
+        monkeypatch.setenv("APPDATA", str(tmp_path))
+        expected = tmp_path / "Encore"
+    else:
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        expected = tmp_path / ".config" / "encore"
+    assert Store().folder == expected
+
+
+def test_profiles_sorted_and_corrupt_files_preserved(tmp_path):
+    store = Store(tmp_path)
+    zoo = Profile("Zoo", uuid4().hex, events=[Event(0, "move", x=-10)])
+    acao = Profile("ação", uuid4().hex)
+    for profile in (zoo, acao):
+        store.save_profile(profile)
+
+    bad = tmp_path / "profiles" / f"{uuid4().hex}.json"
+    bad.write_bytes(b"{")
+    assert store.list_profiles() == [acao, zoo]
+    assert store.broken == [bad]
+    assert bad.read_bytes() == b"{"
+
+    store.delete_profile(zoo.id)
+    store.delete_profile(zoo.id)
+    assert store.list_profiles() == [acao]
+    assert store.broken == [bad]
+
+
+def test_delete_rejects_path_traversal(tmp_path):
+    store = Store(tmp_path)
+    (tmp_path / "profiles").mkdir()
+    path = tmp_path / "settings.json"
+    path.write_text("intacto", encoding="utf-8")
+    for id in ("../settings", "..\\settings", str(path.with_suffix(""))):
+        with pytest.raises(ValueError, match="Identificador inválido"):
+            store.delete_profile(id)
+    assert path.read_text(encoding="utf-8") == "intacto"
+
+
+def test_settings_round_trip_and_fallback(tmp_path):
+    store = Store(tmp_path)
+    assert store.load_settings() == Settings()
+    saved = Settings(countdown=0, always_on_top=False)
+    store.save_settings(saved)
+    assert store.load_settings() == saved
+    path = tmp_path / "settings.json"
+    for content in (b"\xff", b"{}", b"{"):
+        path.write_bytes(content)
+        assert store.load_settings() == Settings()
+
+
+def test_failed_atomic_replace_preserves_previous_version(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    original = Settings(countdown=2)
+    store.save_settings(original)
+
+    def reject_replace(source, destination):
+        assert Path(source).parent == Path(destination).parent
+        assert json.loads(Path(source).read_text(encoding="utf-8"))["countdown"] == 1
+        raise OSError("Falha simulada")
+
+    monkeypatch.setattr(os, "replace", reject_replace)
+    with pytest.raises(OSError, match="Falha simulada"):
+        store.save_settings(Settings(countdown=1))
+    assert store.load_settings() == original
+    assert list(tmp_path.iterdir()) == [tmp_path / "settings.json"]
+
+
+def test_export_and_import_create_independent_profile(tmp_path):
+    store = Store(tmp_path / "app")
+    original = Profile("Olá", uuid4().hex, "ctrl+f6", events=[Event(0, "scroll", dy=1)])
+    path = tmp_path / "exportado.json"
+    store.save_profile(original)
+    store.export_profile(original, path)
+    assert json.loads(path.read_text(encoding="utf-8")) == to_dict(original)
+
+    imported = store.import_profile(path)
+    assert UUID(imported.id).version == 4
+    assert imported.id != original.id
+    assert imported.hotkey == ""
+    assert imported.events == original.events
+    assert imported.playback == original.playback
+    assert imported.name == original.name
+    assert sorted(store.list_profiles(), key=lambda profile: profile.id) == sorted(
+        [original, imported], key=lambda profile: profile.id
+    )
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [(b"{", "JSON do perfil inválido"), (b"\xff", "JSON do perfil inválido"),
+     (b"{}", "Formato de perfil inválido")],
+)
+def test_import_rejects_corrupt_files(tmp_path, content, message):
+    path = tmp_path / "arquivo.json"
+    path.write_bytes(content)
+    store = Store(tmp_path)
+    with pytest.raises(ValueError, match=message):
+        store.import_profile(path)
+    assert store.list_profiles() == []
+
+
+def test_import_rejects_unreadable_and_oversized_files(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    path = tmp_path / "arquivo.json"
+    with pytest.raises(ValueError, match="Não foi possível ler"):
+        store.import_profile(path)
+    monkeypatch.setattr("encore.store._MAX_IMPORT_BYTES", 8)
+    path.write_bytes(b" " * 9)
+    with pytest.raises(ValueError, match="maior que 200 MB"):
+        store.import_profile(path)
+
+
+def test_import_rejects_malicious_id(tmp_path):
+    path = tmp_path / "arquivo.json"
+    path.write_text(json.dumps(to_dict(Profile("Perfil", "../settings"))), encoding="utf-8")
+    store = Store(tmp_path)
+    with pytest.raises(ValueError, match="Identificador inválido"):
+        store.import_profile(path)
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(("digits", "message"), [
+    (400, "Número do perfil fora do limite"),
+    (5000, "JSON do perfil inválido"),
+])
+def test_giant_integer_on_import_and_listing(tmp_path, digits, message):
+    store = Store(tmp_path)
+    profile = Profile("Perfil", uuid4().hex, events=[Event(0, "move")])
+    path = tmp_path / "profiles" / f"{profile.id}.json"
+    store.save_profile(profile)
+    content = path.read_text(encoding="utf-8").replace('"t": 0', '"t": ' + "9" * digits)
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        store.import_profile(path)
+    assert store.list_profiles() == []
+    assert store.broken == [path]
