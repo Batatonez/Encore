@@ -1,2 +1,7 @@
 .orchestrator/
 .env
+__pycache__/
+.venv/
+build/
+dist/
+.pytest_cache/
