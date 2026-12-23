@@ -1,0 +1,532 @@
+import os
+import threading
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QDialog
+
+from encore.model import Event, Playback, Profile, Settings
+from encore.ui.app import prepare
+from encore.ui.controller import Controller, State, format_hotkey
+from encore.ui.widgets import format_time
+from encore.ui.window import Window
+
+CLICK = [Event(0.0, "button", x=5, y=5, button="left", pressed=True),
+         Event(0.1, "button", x=5, y=5, button="left", pressed=False)]
+
+
+class FakeStore:
+    def __init__(self, profiles):
+        self.profiles = profiles
+        self.settings = Settings()
+        self.broken = []
+        self.saved = []
+        self.deleted = []
+        self.fail = False
+
+    def list_profiles(self):
+        return list(self.profiles)
+
+    def load_settings(self):
+        return self.settings
+
+    def save_settings(self, s):
+        pass
+
+    def save_profile(self, p):
+        if self.fail:
+            raise OSError("disco cheio")
+        self.saved.append(p.id)
+
+    def delete_profile(self, id):
+        self.deleted.append(id)
+
+    def import_profile(self, path):
+        raise ValueError("Formato de perfil inválido")
+
+    def export_profile(self, p, path):
+        raise OSError("sem permissão")
+
+
+class FakeRecorder:
+    def __init__(self):
+        self.active = False
+        self.events = []
+        self.fed = []
+        self.dropped = None
+
+    def start(self):
+        self.active = True
+
+    def feed(self, event_sem_tempo):
+        self.fed.append((event_sem_tempo, threading.current_thread()))
+
+    def stop(self, drop_last_click=False):
+        self.active = False
+        self.dropped = drop_last_click
+        return self.events
+
+
+class FakeHub:
+    def __init__(self, on_event, on_hotkey):
+        self.on_event, self.on_hotkey = on_event, on_hotkey
+        self.hotkeys = []
+        self.emergency = ""
+        self.capture = None
+        self.running = False
+        self.error = None
+
+    def start(self):
+        if self.error:
+            raise self.error
+        self.running = True
+
+    def stop(self):
+        self.running = False
+
+    def set_hotkeys(self, hotkeys, emergency=""):
+        self.hotkeys, self.emergency = hotkeys, emergency
+
+    def capture_hotkey(self, callback):
+        self.capture = callback
+
+    def cancel_capture(self):
+        self.capture = None
+
+    def press(self, combo):
+        """Aperta em outra thread, como o pynput. A emergência passa por cima da captura."""
+        if combo == self.emergency:
+            run_in_thread(self.on_hotkey, combo)
+        elif self.capture:
+            capture, self.capture = self.capture, None
+            run_in_thread(capture, combo)
+        elif combo in self.hotkeys:
+            run_in_thread(self.on_hotkey, combo)
+
+
+class FakePlayer:
+    """stop() só sinaliza; on_finish vem de outra thread."""
+
+    def __init__(self, on_progress, on_finish):
+        self.on_progress, self.on_finish = on_progress, on_finish
+        self.playing = None
+        self.calls = []
+
+    def play(self, events, playback):
+        self.calls.append("play")
+        self.playing = events
+
+    def stop(self):
+        self.calls.append("stop")
+        if self.playing is not None:
+            self.finish()
+
+    def finish(self, error=None):
+        self.playing = None
+        run_in_thread(self.on_finish, error)
+
+    def wait(self, timeout=None):
+        assert threading.current_thread() is threading.main_thread()
+        self.calls.append("wait")
+
+
+def run_in_thread(target, *args):
+    thread = threading.Thread(target=target, args=args)
+    thread.start()
+    thread.join()
+
+
+def make_controller(profiles):
+    return Controller(FakeStore(profiles), FakeRecorder(), FakeHub, FakePlayer)
+
+
+def profile(number, name, hotkey="", events=CLICK):
+    return Profile(name, f"{number:032x}", hotkey, Playback(), list(events))
+
+
+@pytest.fixture(scope="module")
+def app():
+    app = QApplication.instance() or QApplication([])
+    prepare(app)
+    return app
+
+
+@pytest.fixture
+def control(app):
+    controller = make_controller([profile(1, "Login", "f6"), profile(2, "Pedidos", "f7")])
+    controller.notices = []
+    controller.questions = []
+    controller.answer = True
+    controller.notice.connect(lambda text, error: controller.notices.append((text, error)))
+    controller.confirm = lambda *question: controller.questions.append(question) or controller.answer
+    controller.start()
+    yield controller
+    controller.shutdown()
+
+
+def settle():
+    QTest.qWait(20)
+
+
+def record(control):
+    control.toggle_record()
+    while control.state is State.COUNTDOWN:
+        control._tick()
+
+
+def test_record_flow_counts_down_and_saves(control):
+    control.toggle_record()
+    assert (control.state, control.count_left) == (State.COUNTDOWN, 3)
+    control._tick()
+    assert control.count_left == 2 and not control.recorder.active
+    control._tick()
+    control._tick()
+    assert control.state is State.RECORDING and control.recorder.active
+    control.recorder.events = new = [Event(0.0, "move", x=1)]
+    control.toggle_record(by_click=True)
+    assert control.state is State.IDLE
+    assert control.recorder.dropped is True
+    assert control.current.events == new
+    assert control.store.saved == [control.current.id]
+
+
+def test_hotkey_stops_recording_without_dropping_click(control):
+    record(control)
+    control.recorder.events = CLICK
+    control.hub.press("f8")
+    settle()
+    assert control.state is State.IDLE and control.recorder.dropped is False
+
+
+def test_events_are_fed_on_the_hub_thread(control):
+    record(control)
+    run_in_thread(control.hub.on_event, CLICK[0])
+    event, thread = control.recorder.fed[0]
+    assert event is CLICK[0] and thread is not threading.main_thread()
+
+
+def test_no_countdown_starts_at_once(control):
+    control.settings.countdown = 0
+    control.toggle_record()
+    assert control.state is State.RECORDING
+
+
+def test_overwrite_needs_confirmation(control):
+    control.answer = False
+    control.toggle_record()
+    assert len(control.questions) == 1
+    assert control.state is State.IDLE and control.current.events == CLICK
+
+
+def test_overwrite_is_dropped_if_playback_started_during_the_question(control):
+    control.confirm = lambda *question: control.toggle_play() or True
+    control.toggle_record()
+    assert control.state is State.PLAYING
+
+
+def test_empty_profile_records_without_question(control):
+    control.new_profile()
+    control.toggle_record()
+    assert control.questions == [] and control.state is State.COUNTDOWN
+
+
+@pytest.mark.parametrize("key", ["f8", "f10"])
+def test_cancelled_countdown_keeps_macro(control, key):
+    control.toggle_record()
+    control.hub.press(key)
+    settle()
+    assert control.state is State.IDLE and control.current.events == CLICK
+    assert not control._countdown.isActive()
+
+
+def test_empty_recording_keeps_macro(control):
+    record(control)
+    control.toggle_record()
+    assert control.current.events == CLICK and control.store.saved == []
+    assert "Nada foi gravado" in control.notices[-1][0]
+
+
+def test_recording_without_profile_creates_one(app):
+    control = make_controller([])
+    control.start()
+    record(control)
+    assert control.profiles == [] and control.shown_name == "Macro 1"
+    control.toggle_record()
+    assert control.profiles == []
+    record(control)
+    control.recorder.events = CLICK
+    control.toggle_record()
+    assert [p.name for p in control.profiles] == ["Macro 1"]
+    control.new_profile()
+    assert control.current.name == "Macro 2"
+    control.shutdown()
+
+
+def test_play_and_finish(control):
+    control.toggle_play()
+    assert control.state is State.PLAYING and control.player.playing == CLICK
+    run_in_thread(control.player.on_progress, 4)
+    settle()
+    assert control.cycle == 4
+    control.toggle_record()
+    assert control.state is State.PLAYING
+    control.player.finish()
+    settle()
+    assert control.state is State.IDLE
+
+
+def test_playback_error_is_shown(control):
+    control.toggle_play()
+    control.player.finish(OSError("entrada bloqueada"))
+    settle()
+    assert control.state is State.IDLE
+    text, error = control.notices[-1]
+    assert "entrada bloqueada" in text and error
+
+
+def test_play_without_macro(control):
+    control.new_profile()
+    control.toggle_play()
+    assert control.state is State.IDLE and control.player.playing is None
+    assert "ainda não tem macro" in control.notices[-1][0]
+
+
+def test_play_is_refused_while_recording(control):
+    record(control)
+    control.hub.press("f9")
+    control.hub.press("f7")
+    settle()
+    assert control.state is State.RECORDING and control.player.playing is None
+
+
+def test_profile_hotkey_selects_plays_and_stops(control):
+    control.hub.press("f7")
+    settle()
+    assert control.current.name == "Pedidos" and control.state is State.PLAYING
+    control.hub.press("f6")
+    settle()
+    assert control.current.name == "Pedidos" and control.state is State.PLAYING
+    control.hub.press("f7")
+    settle()
+    assert control.state is State.IDLE
+
+
+def test_emergency_stops_player_without_the_interface(control):
+    control.toggle_play()
+    control.hub.press("f10")
+    assert control.player.calls == ["play", "stop"]  # nenhum evento do Qt rodou até aqui
+    settle()
+    assert control.state is State.IDLE
+
+
+def test_emergency_keeps_what_was_recorded(control):
+    record(control)
+    control.recorder.events = [CLICK[0]]
+    control.hub.press("f10")
+    settle()
+    assert control.state is State.IDLE and control.current.events == [CLICK[0]]
+
+
+@pytest.mark.parametrize("target, combo, owner", [
+    ("profile", "f8", "Gravar"),
+    ("profile", "f7", "perfil Pedidos"),
+    ("profile", "f10", "Parada de emergência"),
+    ("record_hotkey", "ctrl+f10", "Parada de emergência"),
+    ("play_hotkey", "f6", "perfil Login"),
+    ("stop_hotkey", "f9", "Repetir"),
+])
+def test_hotkey_conflicts_name_the_owner(control, target, combo, owner):
+    control.start_capture(target)
+    control.hub.press(combo)
+    settle()
+    text, error = control.notices[-1]
+    assert owner in text and error
+    assert control.capturing == "" and control.hub.capture is None
+    assert control.current.hotkey == "f6" and control.settings == Settings(last_profile="")
+
+
+def test_emergency_cannot_take_a_key_used_with_modifiers(control):
+    control.set_hotkey("profile", "ctrl+f5")
+    assert not control.set_hotkey("stop_hotkey", "f5")
+    assert control.set_hotkey("stop_hotkey", "alt+f5")
+    assert control.hub.emergency == "alt+f5"
+
+
+def test_capture_changes_clears_and_cancels(control):
+    control.start_capture("profile")
+    control.hub.press("ctrl+shift+1")
+    settle()
+    assert control.current.hotkey == "ctrl+shift+1"
+    assert control.hub.hotkeys == ["f8", "f9", "ctrl+shift+1", "f7"]
+    control.start_capture("profile")
+    control.hub.press("esc")
+    settle()
+    assert control.current.hotkey == "ctrl+shift+1"
+    control.set_hotkey("profile", "")
+    assert control.current.hotkey == "" and "" not in control.hub.hotkeys
+
+
+def test_starting_play_cancels_capture(control):
+    control.start_capture("profile")
+    control.toggle_play()
+    assert control.hub.capture is None and control.capturing == ""
+
+
+def test_profile_actions(control):
+    control.set_playback(speed=2.0)
+    control.duplicate_profile()
+    copy = control.current
+    assert (copy.name, copy.hotkey, copy.playback.speed) == ("Login (cópia)", "", 2.0)
+    control.set_playback(speed=5.0)
+    assert control.profiles[0].playback.speed == 2.0
+    control.rename_profile("  Zebra ")
+    assert [p.name for p in control.profiles] == ["Login", "Pedidos", "Zebra"]
+    control.rename_profile("   ")
+    assert copy.name == "Zebra"
+    control.delete_profile()
+    assert control.store.deleted == [copy.id] and control.current.name == "Pedidos"
+    control.answer = False
+    control.delete_profile()
+    assert control.current.name == "Pedidos"
+
+
+def test_disk_errors_reach_the_interface(control):
+    control.store.fail = True
+    control.set_playback(count=9)
+    assert control.save_pending() is False
+    control.import_profile(Path("x.json"))
+    control.export_profile(control.current, Path("x.json"))
+    assert [error for _, error in control.notices] == [True] * 3
+    control.store.fail = False
+    assert control.save_pending() is True
+
+
+def test_listener_error_is_shown_and_blocks_recording(app):
+    control = make_controller([])
+    notices = []
+    control.notice.connect(lambda text, error: notices.append(text))
+    control.hub.error = OSError("negado")
+    control.start()
+    control.toggle_record()
+    assert control.state is State.IDLE and "negado" in notices[0] and len(notices) == 2
+
+
+def test_recording_stops_at_the_format_limit(control, monkeypatch):
+    monkeypatch.setattr("encore.ui.controller.MAX_EVENTS", 2)
+    record(control)
+    control.recorder.events = CLICK + CLICK
+    for event in CLICK:
+        run_in_thread(control.hub.on_event, event)
+    settle()
+    assert control.state is State.IDLE and len(control.current.events) == 2
+
+
+@pytest.fixture
+def window(control):
+    window = Window(control)
+    window.show()
+    window.activateWindow()
+    yield window
+    window.close()
+
+
+def test_stop_by_mouse_drops_the_click_but_not_by_keyboard(window, control):
+    control.confirm = lambda *question: True
+    control.settings.countdown = 0
+    control.recorder.events = CLICK
+    button = window.record_button
+    for stop, dropped in [(lambda: QTest.mouseClick(button, Qt.MouseButton.LeftButton), True),
+                          (lambda: QTest.keyClick(button, Qt.Key.Key_Space), False)]:
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        assert control.state is State.RECORDING
+        stop()
+        assert control.state is State.IDLE and control.recorder.dropped is dropped
+
+
+def test_busy_window_locks_edits_and_takes_focus_from_buttons(window, control):
+    window.play_button.setFocus()
+    window.play_button.click()
+    assert not window.record_button.isEnabled() and not window.pages.isEnabled()
+    assert not window.play_button.hasFocus()
+    assert window.status.text() == "Repetindo" and window.figure.text() == "1 de 1"
+
+
+def test_emergency_works_with_a_dialog_open(window, control):
+    seen = []
+
+    def during():
+        control.toggle_play()
+        control.hub.press("f10")
+        QTimer.singleShot(50, finish)
+
+    def finish():
+        seen.append(control.state)
+        next(w for w in QApplication.topLevelWidgets()
+             if isinstance(w, QDialog) and w.isVisible()).reject()
+
+    QTimer.singleShot(0, during)
+    control.confirm = window.ask
+    control.toggle_record()
+    assert seen == [State.IDLE] and control.current.events == CLICK
+
+
+def test_window_stays_on_screen(window):
+    area = window.screen().availableGeometry()
+    window.move(area.bottomRight() - QPoint(40, 40))
+    window.keep_visible()
+    assert area.contains(window.frameGeometry())
+    window.set_expanded(True)
+    QTest.qWait(250)
+    assert window.height() > 400 and area.contains(window.frameGeometry())
+
+
+def test_controls_change_the_profile(window, control):
+    window.minutes.spin.setValue(2)
+    window.seconds.spin.setValue(5)
+    assert control.current.playback.seconds == 125
+    window.minutes.spin.setValue(0)
+    window.seconds.spin.setValue(0)
+    assert control.current.playback.seconds == 1
+    window.mode.chosen.emit("forever")
+    window.speed.spin.setValue(2.5)
+    assert (control.current.playback.mode, control.current.playback.speed) == ("forever", 2.5)
+    window.set_expanded(True)
+    window._edit_name()
+    QTest.keyClicks(window.name_edit, "Entrar no sistema")
+    QTest.keyClick(window.name_edit, Qt.Key.Key_Return)
+    assert control.current.name == "Entrar no sistema"
+    window.list.setCurrentRow(1)
+    settle()
+    assert control.current is control.profiles[1]
+
+
+def test_long_name_is_shortened_only_while_not_editing(window, control):
+    name = "Coletar recompensa diária do evento de fim de ano"
+    control.rename_profile(name)
+    window.set_expanded(True)
+    QTest.qWait(250)
+    edit = window.name_edit
+    assert edit.text().endswith("\u2026")
+    edit.setFocus()
+    assert edit.text() == name
+    QTest.keyClick(edit, Qt.Key.Key_Return)
+    assert control.current.name == name and edit.text().endswith("\u2026")
+
+
+def test_closing_stops_everything_and_saves(window, control):
+    control.set_playback(count=3)
+    control.toggle_play()
+    window.close()
+    assert control.player.calls[-2:] == ["stop", "wait"] and not control.hub.running
+    assert control.store.saved == [control.current.id]
+
+
+def test_formatting():
+    assert format_hotkey("ctrl+shift+f6") == "Ctrl + Shift + F6"
+    assert format_hotkey("vk:97") == "Num 1"
+    assert format_time(14.37, tenths=True) == "0:14,3"
+    assert format_time(3725) == "1:02:05"
