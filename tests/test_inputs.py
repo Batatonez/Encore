@@ -1,4 +1,3 @@
-import os
 import sys
 from enum import Enum
 from types import SimpleNamespace
@@ -9,13 +8,13 @@ import pytest
 from encore.model import Event
 
 
-# O backend dummy fornece os tipos do pynput mesmo em CI sem servidor X.
-if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+# Fora do Windows, os testes usam os tipos do backend dummy.
+if sys.platform != "win32":
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("PYNPUT_BACKEND", "dummy")
         from encore import inputs
 else:
-    inputs = pytest.importorskip("encore.inputs", exc_type=ImportError)
+    from encore import inputs
 
 Key = inputs.keyboard.Key
 KeyCode = inputs.keyboard.KeyCode
@@ -83,7 +82,6 @@ def test_windows_scan(vk, mapped, expected):
 def test_windows_filter_uses_vk_even_with_ctrl(hub, monkeypatch):
     listener, events, hotkeys = hub
     monkeypatch.setattr(inputs, "_WINDOWS", True)
-    monkeypatch.setattr(inputs, "_X11", False)
     listener.set_hotkeys(["ctrl+a", "f8"])
     listener._on_press(Key.ctrl_r)
     tap(listener, KeyCode.from_char("\x01", vk=65))
@@ -106,6 +104,20 @@ def test_windows_filter_uses_vk_even_with_ctrl(hub, monkeypatch):
         Event(0, "key", key="vk:57357", pressed=True),
         Event(0, "key", key="vk:57357"),
     ]
+
+
+@pytest.mark.parametrize("vk", [0, 255])
+def test_windows_filter_ignores_invalid_vk(hub, monkeypatch, vk):
+    listener, events, hotkeys = hub
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    listener.set_hotkeys(["f8"])
+    for message in (0x100, 0x101, 0x104, 0x105):
+        result = listener._win_key_filter(
+            message, SimpleNamespace(vkCode=vk, scanCode=0x42, flags=0)
+        )
+        assert result is False
+    assert events == []
+    assert hotkeys == []
 
 
 def test_hotkey_exact_once_and_keeps_both_modifier_sides(hub):
@@ -162,7 +174,7 @@ def test_emergency_requires_configured_modifiers_and_takes_priority(hub):
     assert hotkeys == ["shift+f10", "ctrl+f10", "ctrl+shift+f10"]
 
 
-def test_windows_discards_only_released_modifiers(hub, monkeypatch):
+def test_windows_uses_only_async_held_modifiers_for_normal_hotkeys(hub, monkeypatch):
     listener, _, hotkeys = hub
     monkeypatch.setattr(inputs, "_WINDOWS", True)
     down = set()
@@ -184,17 +196,9 @@ def test_windows_discards_only_released_modifiers(hub, monkeypatch):
     down.difference_update((vk.LCONTROL, vk.RMENU, vk.LWIN))
     feed(vk.F8)
     feed(vk.F8, pressed=False)
-    assert listener._down == {"ctrl_r": "ctrl"}
-
     down.clear()
-    key_is_down.reset_mock()
-    feed(vk.RCONTROL)
-    key_is_down.assert_not_called()
-    assert listener._down == {"ctrl_r": "ctrl"}
-
     feed(vk.F8)
     feed(vk.F8, pressed=False)
-    assert listener._down == {}
     assert hotkeys == ["ctrl+f8", "f8"]
 
 
@@ -248,7 +252,6 @@ def test_listener_lifecycle(hub, monkeypatch):
     listener, events, _ = hub
     keyboards = [Mock(), Mock()]
     mice = [Mock(), Mock()]
-    monkeypatch.setattr(inputs, "_X11", False)
     keyboard_listener = Mock(side_effect=keyboards)
     monkeypatch.setattr(inputs.keyboard, "Listener", keyboard_listener)
     monkeypatch.setattr(inputs.mouse, "Listener", Mock(side_effect=mice))
@@ -270,10 +273,9 @@ def test_listener_lifecycle(hub, monkeypatch):
 
 
 def test_output_dispatch_and_position(monkeypatch):
-    buttons = Enum("Buttons", "left right middle x1 x2 button8 button9")
+    buttons = Enum("Buttons", "left right middle x1 x2")
     keyboard_controller, mouse_controller = Mock(), Mock(position=(0, 0))
     monkeypatch.setattr(inputs, "_WINDOWS", False)
-    monkeypatch.setattr(inputs, "_X11", True)
     monkeypatch.setattr(inputs.mouse, "Button", buttons)
     monkeypatch.setattr(inputs.keyboard, "Controller", lambda: keyboard_controller)
     monkeypatch.setattr(inputs.mouse, "Controller", lambda: mouse_controller)
@@ -295,7 +297,7 @@ def test_output_dispatch_and_position(monkeypatch):
     output.send(Event(0, "scroll", x=-40, y=25, dx=1, dy=-2))
 
     assert keyboard_controller.mock_calls == [call.press(KeyCode.from_vk(65)), call.release(Key.f8)]
-    assert mouse_controller.mock_calls == [call.press(buttons.button8), call.release(buttons.button9), call.scroll(1, -2)]
+    assert mouse_controller.mock_calls == [call.press(buttons.x1), call.release(buttons.x2), call.scroll(1, -2)]
 
 
 def test_windows_output_uses_scan_code_flags(monkeypatch):
@@ -303,7 +305,7 @@ def test_windows_output_uses_scan_code_flags(monkeypatch):
     extended = {
         33: 0x49, 34: 0x51, 35: 0x4F, 36: 0x47,
         37: 0x4B, 38: 0x48, 39: 0x4D, 40: 0x50,
-        44: 0x37, 45: 0x52, 46: 0x53,
+        45: 0x52, 46: 0x53,
         91: 0x5B, 92: 0x5C, 93: 0x5D, 111: 0x35, 163: 0x1D, 165: 0x38,
         173: 0x20, 174: 0x2E, 175: 0x30, 176: 0x19, 177: 0x10,
         178: 0x24, 179: 0x22, 181: 0x6D,
@@ -326,3 +328,70 @@ def test_windows_output_uses_scan_code_flags(monkeypatch):
         (57357, 13, {"_scan": 0x1C, "_flags": 9}),
     ]:
         assert inputs._windows_output_key(f"vk:{key}") == (vk, fields)
+
+def test_windows_emergency_uses_physical_ctrl_after_injected_release(hub, monkeypatch):
+    listener, _, hotkeys = hub
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    monkeypatch.setattr(inputs, "_windows_key_is_down", lambda vk: False)
+    listener.set_hotkeys(["f8"], emergency="ctrl+q")
+    listener._on_press(Key.ctrl_l)
+    listener._win_key_filter(0x101, SimpleNamespace(vkCode=162, scanCode=0x1D, flags=0x10))
+    tap(listener, Key.f8)
+    listener.capture_hotkey(lambda _: pytest.fail("A emergência tem prioridade"))
+    listener._win_key_filter(0x100, SimpleNamespace(vkCode=81, scanCode=0x10, flags=0))
+    assert hotkeys == ["f8", "ctrl+q"]
+
+
+def test_windows_hotkey_recovers_lost_release_but_ignores_repeat(hub, monkeypatch):
+    listener, events, hotkeys = hub
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    is_down = Mock(side_effect=[True, False])
+    monkeypatch.setattr(inputs, "_windows_key_is_down", is_down)
+    listener.set_hotkeys(["f10"])
+    data = SimpleNamespace(vkCode=inputs.VK.F10, scanCode=0x44, flags=0)
+    for _ in range(3):
+        listener._win_key_filter(0x100, data)
+    listener._win_key_filter(0x101, data)
+    assert hotkeys == ["f10", "f10"]
+    assert events == []
+
+
+def test_windows_repeat_reaches_on_event(hub, monkeypatch):
+    listener, events, _ = hub
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    data = SimpleNamespace(vkCode=inputs.VK.BACK, scanCode=0x0E, flags=0)
+    for message in (0x100, 0x100, 0x101):
+        listener._win_key_filter(message, data)
+    assert [(event.key, event.pressed) for event in events] == [("backspace", True)] * 2 + [("backspace", False)]
+
+
+def test_fractional_scroll_keeps_independent_remainders_and_discards_injected(hub):
+    listener, events, _ = hub
+    assert inputs._scroll_steps(-90, 150) == (1, 30)
+    assert inputs._scroll_steps(0, -30) == (0, -30)
+
+    def wheel(message, delta, flags=0):
+        data = SimpleNamespace(mouseData=(delta & 0xffff) << 16, flags=flags, pt=SimpleNamespace(x=3, y=7))
+        assert listener._win_mouse_filter(message, data) is False
+
+    for _ in range(3):
+        wheel(0x020A, 30)
+        wheel(0x020E, -30)
+    wheel(0x020A, 120, flags=1)
+    wheel(0x020E, -120, flags=2)
+    assert events == []
+    wheel(0x020A, -30)
+    wheel(0x020E, -30)
+    wheel(0x020A, -90)
+    assert events == [Event(0, "scroll", x=3, y=7, dx=-1), Event(0, "scroll", x=3, y=7, dy=-1)]
+
+
+def test_modifiers_released(monkeypatch):
+    down = {inputs.VK.RMENU}
+    monkeypatch.setattr(inputs, "_windows_key_is_down", down.__contains__)
+    monkeypatch.setattr(inputs, "_WINDOWS", False)
+    assert inputs.modifiers_released()
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    assert not inputs.modifiers_released()
+    down.clear()
+    assert inputs.modifiers_released()

@@ -7,12 +7,19 @@ import time
 
 import pytest
 
-from encore.inputs import InputHub, Output
+if sys.platform != "win32":
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PYNPUT_BACKEND", "dummy")
+        from encore import inputs
+else:
+    from encore import inputs
+
+InputHub, Output = inputs.InputHub, inputs.Output
 from encore.model import Event, Playback
 from encore.player import Player
 
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="requires Windows hooks and SendInput")
+requires_windows = pytest.mark.skipif(sys.platform != "win32", reason="requires Windows hooks and SendInput")
 
 
 def _eventually(predicate, timeout=1.0):
@@ -43,6 +50,7 @@ def _cursor_position():
     return point.x, point.y
 
 
+@requires_windows
 def test_output_moves_cursor_to_exact_points():
     output = Output()
     original = _cursor_position()
@@ -58,6 +66,7 @@ def test_output_moves_cursor_to_exact_points():
         output.send(Event(0, "move", x=original[0], y=original[1]))
 
 
+@requires_windows
 def test_output_keys_have_expected_real_hook_metadata():
     from pynput import keyboard
 
@@ -114,6 +123,7 @@ def test_output_keys_have_expected_real_hook_metadata():
         listener.join()
 
 
+@requires_windows
 def test_input_hub_ignores_output_injected_key_and_motion():
     events, hotkeys = [], []
     hub = InputHub(events.append, hotkeys.append)
@@ -134,6 +144,7 @@ def test_input_hub_ignores_output_injected_key_and_motion():
         hub.stop()
 
 
+@requires_windows
 def test_player_stop_releases_real_shift_promptly():
     output = Output()
     player = Player(output)
@@ -157,6 +168,7 @@ def test_player_stop_releases_real_shift_promptly():
         output.send(Event(0, "key", key="shift_l", pressed=False))
 
 
+@requires_windows
 def test_player_5ms_schedule_has_low_median_lateness():
     sent = []
 
@@ -173,3 +185,9 @@ def test_player_5ms_schedule_has_low_median_lateness():
     lateness_ms = [(actual - (started + target)) * 1000 for target, actual in sent]
     median_ms = statistics.median(lateness_ms)
     assert median_ms < 3, f"median Player scheduling lateness was {median_ms:.3f} ms (limit 3 ms)"
+
+def test_print_screen_uses_fixed_extended_scan():
+    def unexpected_mapping(vk):
+        pytest.fail(f"MapVirtualKey foi chamado para o VK {vk}")
+
+    assert inputs._windows_scan(inputs.VK.SNAPSHOT, unexpected_mapping) == (0x37, True)
