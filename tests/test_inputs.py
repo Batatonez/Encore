@@ -300,17 +300,29 @@ def test_output_dispatch_and_position(monkeypatch):
 
 def test_windows_output_uses_scan_code_flags(monkeypatch):
     flags = SimpleNamespace(SCANCODE=8, EXTENDEDKEY=1)
-    mapping = {65: 0x1E, 37: 0xE04B, 46: 0xE053, 97: 0x4F, 165: 0xE038}
+    extended = {
+        33: 0x49, 34: 0x51, 35: 0x4F, 36: 0x47,
+        37: 0x4B, 38: 0x48, 39: 0x4D, 40: 0x50,
+        44: 0x37, 45: 0x52, 46: 0x53,
+        91: 0x5B, 92: 0x5C, 93: 0x5D, 111: 0x35, 163: 0x1D, 165: 0x38,
+        173: 0x20, 174: 0x2E, 175: 0x30, 176: 0x19, 177: 0x10,
+        178: 0x24, 179: 0x22, 181: 0x6D,
+    }
+    regular = {
+        13: 0x1C, 65: 0x1E, 96: 0x52, 97: 0x4F, 98: 0x50, 99: 0x51,
+        100: 0x4B, 101: 0x4C, 102: 0x4D, 103: 0x47, 104: 0x48, 105: 0x49,
+        106: 0x37, 107: 0x4E, 109: 0x4A, 110: 0x53, 162: 0x1D, 164: 0x38,
+    }
+    mapping = {**extended, **regular, 108: 0, 144: 0x45}
     monkeypatch.setattr(inputs, "KEYBDINPUT", flags, raising=False)
     monkeypatch.setattr(inputs, "MapVirtualKey", lambda vk, mode: mapping[vk], raising=False)
     monkeypatch.setattr(inputs.keyboard, "KeyCode", SimpleNamespace(from_vk=lambda vk, **fields: (vk, fields)))
 
-    for key, vk, scan, expected_flags in [
-        ("vk:65", 65, 0x1E, 8),
-        ("vk:37", 37, 0x4B, 9),
-        ("vk:46", 46, 0x53, 9),
-        ("vk:97", 97, 0x4F, 8),
-        ("vk:165", 165, 0x38, 9),
-        ("vk:57357", 13, 0x1C, 9),
+    for key, vk, fields in [
+        *((vk, vk, {"_scan": scan, "_flags": 9}) for vk, scan in extended.items()),
+        *((vk, vk, {"_scan": scan, "_flags": 8}) for vk, scan in regular.items()),
+        (108, 108, {"_flags": 0}),
+        (144, 144, {"_flags": 1}),
+        (57357, 13, {"_scan": 0x1C, "_flags": 9}),
     ]:
-        assert inputs._windows_output_key(key) == (vk, {"_scan": scan, "_flags": expected_flags})
+        assert inputs._windows_output_key(f"vk:{key}") == (vk, fields)

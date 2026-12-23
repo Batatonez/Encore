@@ -64,6 +64,13 @@ _NUMPAD_NAV = {
 }
 # O Enter numérico usa o mesmo VK do Enter principal, com prefixo E0.
 _NUMPAD_ENTER = 0xE000 | VK.RETURN
+_WIN_EXTENDED_VKS = {
+    VK.LEFT, VK.RIGHT, VK.UP, VK.DOWN, VK.INSERT, VK.DELETE,
+    VK.HOME, VK.END, VK.PRIOR, VK.NEXT, VK.DIVIDE, VK.NUMLOCK,
+    VK.RCONTROL, VK.RMENU, VK.LWIN, VK.RWIN, VK.APPS, VK.SNAPSHOT,
+    VK.MEDIA_PLAY_PAUSE, VK.MEDIA_STOP, VK.MEDIA_PREV_TRACK, VK.MEDIA_NEXT_TRACK,
+    VK.VOLUME_MUTE, VK.VOLUME_DOWN, VK.VOLUME_UP, VK.LAUNCH_MEDIA_SELECT,
+}
 
 
 def _windows_key(vk, scan, extended):
@@ -92,7 +99,7 @@ def _windows_scan(vk, map_scan):
     scan = map_scan(vk)
     if scan >> 8 == 0xE0:
         return scan & 0xFF, True
-    return scan, False
+    return scan, vk in _WIN_EXTENDED_VKS
 
 
 def _windows_output_key(name):
@@ -102,8 +109,6 @@ def _windows_output_key(name):
         # alt_gr e alt_r representam o mesmo VK no Windows.
         vk = keyboard.Key[name].value.vk
     scan, extended = _windows_scan(vk, lambda code: MapVirtualKey(code, 4))
-    if vk == VK.NUMLOCK:
-        extended = True
     if not 0 < scan <= 0xFF or vk in (VK.PAUSE, VK.NUMLOCK):
         return keyboard.KeyCode.from_vk(vk, _flags=KEYBDINPUT.EXTENDEDKEY if extended else 0)
     flags = KEYBDINPUT.SCANCODE | (KEYBDINPUT.EXTENDEDKEY if extended else 0)
