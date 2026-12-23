@@ -1,35 +1,22 @@
 """Captura e reprodução de entradas com pynput."""
 
 import sys
+from ctypes import c_short
 from threading import Lock, current_thread
 
 from pynput import keyboard, mouse
 from pynput._util import win32_vks as VK
 
-from .model import Event
+from .model import Event, MODIFIER_KEYS
 
 
 _WINDOWS = sys.platform == "win32"
-_X11 = keyboard.Listener.__module__.endswith("._xorg")
 if _WINDOWS:
     from ctypes import windll
 
     from pynput._util.win32 import KEYBDINPUT, MapVirtualKey
 
-if _X11:
-    from Xlib.ext.record import StartOfData
-    from pynput._util.xorg_keysyms import KEYPAD_KEYS, KEYSYMS, SYMBOLS
-
-    _KEYPAD_SYMBOLS = frozenset(KEYPAD_KEYS.values())
-
-_MODIFIERS = {
-    name: modifier
-    for modifier in ("ctrl", "alt", "shift", "cmd")
-    for name in (modifier, f"{modifier}_l", f"{modifier}_r")
-}
-_MODIFIERS.update(alt_gr="alt")
 _BUTTONS = {"left", "right", "middle", "x1", "x2"}
-_X_BUTTONS = {"button8": "x1", "button9": "x2"}
 
 _WIN_SPECIAL = {
     VK.MENU: "alt", VK.LMENU: "alt_l", VK.RMENU: "alt_gr",
@@ -48,11 +35,25 @@ _WIN_SPECIAL = {
     VK.MEDIA_NEXT_TRACK: "media_next",
     **{VK.F1 + index: f"f{index + 1}" for index in range(24)},
 }
-_WIN_MODIFIER_VKS = {name: vk for vk, name in _WIN_SPECIAL.items() if name in _MODIFIERS}
+_WIN_VKS = {name: vk for vk, name in _WIN_SPECIAL.items()}
+_WIN_VKS.update(cmd=VK.LWIN, alt_r=VK.RMENU)
+_WIN_MODIFIER_VKS = {vk for name, vk in _WIN_VKS.items() if name in MODIFIER_KEYS}
 
 
 def _windows_key_is_down(vk):
     return bool(windll.user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def modifiers_released():
+    return not _WINDOWS or not any(_windows_key_is_down(vk) for vk in _WIN_MODIFIER_VKS)
+
+
+def _scroll_steps(remainder, delta):
+    if remainder * delta < 0:
+        remainder = 0
+    total = remainder + delta
+    steps = abs(total) // 120 * (-1 if total < 0 else 1)
+    return steps, total - steps * 120
 
 
 # Com Num Lock desligado, o hook informa o VK de navegação.
@@ -67,7 +68,7 @@ _NUMPAD_ENTER = 0xE000 | VK.RETURN
 _WIN_EXTENDED_VKS = {
     VK.LEFT, VK.RIGHT, VK.UP, VK.DOWN, VK.INSERT, VK.DELETE,
     VK.HOME, VK.END, VK.PRIOR, VK.NEXT, VK.DIVIDE, VK.NUMLOCK,
-    VK.RCONTROL, VK.RMENU, VK.LWIN, VK.RWIN, VK.APPS, VK.SNAPSHOT,
+    VK.RCONTROL, VK.RMENU, VK.LWIN, VK.RWIN, VK.APPS,
     VK.MEDIA_PLAY_PAUSE, VK.MEDIA_STOP, VK.MEDIA_PREV_TRACK, VK.MEDIA_NEXT_TRACK,
     VK.VOLUME_MUTE, VK.VOLUME_DOWN, VK.VOLUME_UP, VK.LAUNCH_MEDIA_SELECT,
 }
@@ -96,6 +97,8 @@ def _windows_scan(vk, map_scan):
     """Separa o prefixo E0 do scan code esperado por SendInput."""
     if vk == _NUMPAD_ENTER:
         return 0x1C, True
+    if vk == VK.SNAPSHOT:
+        return 0x37, True
     scan = map_scan(vk)
     if scan >> 8 == 0xE0:
         return scan & 0xFF, True
@@ -124,47 +127,13 @@ def _key_names(key):
         char = key.char
         vk = key.vk
         if vk is None and char and ord(char) <= 0xFF:
-            base = char.lower() if _X11 else char.upper()
+            base = char.upper()
             vk = ord(base) if len(base) == 1 else ord(char)
         if vk is not None:
             name = f"vk:{vk}"
-            if vk == 0xFE03 and _X11:
-                return name, "alt_gr"
             token = char.lower() if char and char.isprintable() and char != "+" else name
             return name, token
     return None, None
-
-
-if _X11:
-    class _X11Listener:
-        # O pynput sinaliza prontidão antes de o servidor ativar o XRecord.
-        def _mark_ready(self):
-            pass
-
-        def _handler(self, reply):
-            if reply.category == StartOfData:
-                super()._mark_ready()
-            super()._handler(reply)
-
-        def _stop_platform(self):
-            self._display_stop.record_disable_context(self._context)
-            self._display_stop.flush()
-
-    class _X11MouseListener(_X11Listener, mouse.Listener):
-        pass
-
-    class _X11KeyboardListener(_X11Listener, keyboard.Listener):
-        def _event_to_key(self, display, event):
-            # O backend achata o numpad para as teclas comuns. O keysym
-            # sem modificadores identifica a mesma tecla no aperto e na soltura.
-            symbol = display.keycode_to_keysym(event.detail, 0)
-            if symbol in _KEYPAD_SYMBOLS or symbol == 0xFE03:
-                return keyboard.KeyCode.from_vk(symbol)
-            key = super()._event_to_key(display, event)
-            if isinstance(key, keyboard.KeyCode) and symbol:
-                _, char = SYMBOLS.get(KEYSYMS.get(symbol), (None, None))
-                return keyboard.KeyCode(vk=symbol, char=char)
-            return key
 
 
 class InputHub:
@@ -177,17 +146,18 @@ class InputHub:
         self._down = {}
         self._hidden = set()
         self._capture = None
+        self._scroll_remainder = [0, 0]
         self._listeners = ()
 
     def start(self):
         if self._listeners:
             return
-        key_listener = _X11KeyboardListener if _X11 else keyboard.Listener
-        mouse_listener = _X11MouseListener if _X11 else mouse.Listener
-        options = {"win32_event_filter": self._win_key_filter} if _WINDOWS else {}
+        key_options = {"win32_event_filter": self._win_key_filter} if _WINDOWS else {}
+        mouse_options = {"win32_event_filter": self._win_mouse_filter} if _WINDOWS else {}
         listeners = (
-            key_listener(on_press=self._on_press, on_release=self._on_release, **options),
-            mouse_listener(on_move=self._on_move, on_click=self._on_click, on_scroll=self._on_scroll),
+            keyboard.Listener(on_press=self._on_press, on_release=self._on_release, **key_options),
+            mouse.Listener(on_move=self._on_move, on_click=self._on_click,
+                           on_scroll=self._on_scroll, **mouse_options),
         )
         self._listeners = listeners
         for item in listeners:
@@ -203,6 +173,7 @@ class InputHub:
                 listener.join()
         with self._lock:
             self._down.clear()
+            self._scroll_remainder = [0, 0]
             self._hidden.clear()
             self._capture = None
 
@@ -222,9 +193,22 @@ class InputHub:
     def _win_key_filter(self, message, data):
         # O callback padrão do Windows descarta o scan code e o prefixo E0.
         # False descarta apenas a conversão do pynput, sem bloquear a tecla.
+        if data.vkCode in (0, 255):
+            return False
         if message in (0x100, 0x101, 0x104, 0x105) and not data.flags & 0x12:
             name, token = _windows_key(data.vkCode, data.scanCode, bool(data.flags & 1))
-            self._handle_key(name, token, message in (0x100, 0x104))
+            self._handle_key(name, token, message in (0x100, 0x104), data.vkCode)
+        return False
+
+    def _win_mouse_filter(self, message, data):
+        if message not in (0x020A, 0x020E):
+            return True
+        if not data.flags & 0x03:
+            axis = int(message == 0x020A)
+            delta = c_short(data.mouseData >> 16).value
+            steps, self._scroll_remainder[axis] = _scroll_steps(self._scroll_remainder[axis], delta)
+            if steps:
+                self._on_scroll(data.pt.x, data.pt.y, steps if axis == 0 else 0, steps if axis == 1 else 0)
         return False
 
     def _on_press(self, key, injected=False):
@@ -235,7 +219,7 @@ class InputHub:
         if not injected:
             self._handle_key(*_key_names(key), False)
 
-    def _handle_key(self, name, token, pressed):
+    def _handle_key(self, name, token, pressed, vk=None):
         if name is None:
             return
 
@@ -247,34 +231,38 @@ class InputHub:
                     self._hidden.remove(name)
                     return
             else:
-                if _WINDOWS:
-                    # O estado assíncrono da tecla deste evento ainda pode estar atrasado.
-                    for held in tuple(self._down):
-                        vk = _WIN_MODIFIER_VKS.get(held)
-                        if held != name and vk is not None and not _windows_key_is_down(vk):
-                            del self._down[held]
-                            self._hidden.discard(held)
+                vk = _WIN_VKS.get(name, vk)
                 already_down = name in self._down
-                modifier = _MODIFIERS.get(token)
+                # O hook vê o estado anterior ao evento atual.
+                if already_down and _WINDOWS and vk is not None and not _windows_key_is_down(vk):
+                    already_down = False
+                    self._hidden.discard(name)
+                modifier = MODIFIER_KEYS.get(token)
                 self._down[name] = modifier
                 if name in self._hidden:
                     return
                 if not already_down:
-                    mods = self._down.values()
-                    prefix = [mod for mod in ("ctrl", "alt", "shift") if mod in mods]
-                    combo = "+".join([*prefix, token])
                     *required, emergency_key = self._emergency.split("+")
-                    if not modifier and token == emergency_key and all(mod in mods for mod in required):
+                    # A emergência usa as transições físicas observadas pelo hook.
+                    if not modifier and token == emergency_key and all(mod in self._down.values() for mod in required):
                         self._hidden.add(name)
                         callback, combo = self._on_hotkey, self._emergency
-                    elif self._capture is not None:
-                        self._hidden.add(name)
-                        if modifier or "cmd" in mods:
-                            return
-                        callback, self._capture = self._capture, None
-                    elif not modifier and "cmd" not in mods and combo in self._hotkeys:
-                        self._hidden.add(name)
-                        callback = self._on_hotkey
+                    else:
+                        mods = {
+                            mod for held, mod in self._down.items()
+                            if mod and (not _WINDOWS or held == name
+                                        or _windows_key_is_down(_WIN_VKS[held]))
+                        }
+                        prefix = [mod for mod in ("ctrl", "alt", "shift") if mod in mods]
+                        combo = "+".join([*prefix, token])
+                        if self._capture is not None:
+                            self._hidden.add(name)
+                            if modifier or "cmd" in mods:
+                                return
+                            callback, self._capture = self._capture, None
+                        elif not modifier and "cmd" not in mods and combo in self._hotkeys:
+                            self._hidden.add(name)
+                            callback = self._on_hotkey
 
         if callback is not None:
             callback(combo)
@@ -286,7 +274,7 @@ class InputHub:
             self._on_event(Event(0, "move", x=x, y=y))
 
     def _on_click(self, x, y, button, pressed, injected=False):
-        name = _X_BUTTONS.get(button.name, button.name)
+        name = button.name
         if not injected and name in _BUTTONS:
             self._on_event(Event(0, "button", x=x, y=y, button=name, pressed=pressed))
 
@@ -312,14 +300,13 @@ class Output:
             action(key)
             return
 
+        if event.kind == "wait":
+            return
         position = (event.x, event.y)
         if event.kind == "move" or self._mouse.position != position:
             self._mouse.position = position
         if event.kind == "button":
-            name = event.button
-            if _X11:
-                name = {"x1": "button8", "x2": "button9"}.get(name, name)
             action = self._mouse.press if event.pressed else self._mouse.release
-            action(mouse.Button[name])
+            action(mouse.Button[event.button])
         elif event.kind == "scroll":
             self._mouse.scroll(event.dx, event.dy)

@@ -4,15 +4,17 @@ import json
 import os
 import re
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
 from .model import Profile, Settings, profile_from_dict, settings_from_dict, to_dict
 
+_EVENTS_PER_BLOCK = 4096
 _MAX_IMPORT_BYTES = 200 * 1024 * 1024
 
 
-def _write_json(path: Path, data: dict) -> None:
+def _write_json(path: Path, data: dict, events=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     file = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False
@@ -20,7 +22,20 @@ def _write_json(path: Path, data: dict) -> None:
     temporary = Path(file.name)
     try:
         with file:
-            json.dump(data, file, ensure_ascii=False, allow_nan=False)
+            header = json.dumps(data, ensure_ascii=False, allow_nan=False)
+            if events is None:
+                file.write(header)
+            else:
+                file.write(header[:-1] + ', "events": [')
+                for offset in range(0, len(events), _EVENTS_PER_BLOCK):
+                    block = [to_dict(event) for event in events[offset:offset + _EVENTS_PER_BLOCK]]
+                    encoded = json.dumps(block, ensure_ascii=False, allow_nan=False)
+                    if offset:
+                        file.write(", ")
+                    file.write(encoded[1:-1])
+                file.write("]}")
+            file.flush()
+            os.fsync(file.fileno())
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -65,23 +80,33 @@ class Store:
         return sorted(profiles, key=lambda profile: profile.name.casefold())
 
     def save_profile(self, p: Profile) -> None:
-        _write_json(self._profile_path(p.id), to_dict(p))
+        self.export_profile(p, self._profile_path(p.id))
 
     def delete_profile(self, id: str) -> None:
         self._profile_path(id).unlink(missing_ok=True)
 
     def load_settings(self) -> Settings:
+        path = self.folder / "settings.json"
         try:
-            data = json.loads((self.folder / "settings.json").read_text(encoding="utf-8"))
-            return settings_from_dict(data)
-        except (OSError, ValueError, RecursionError):
+            raw = path.read_bytes()
+        except OSError:
+            return Settings()
+        try:
+            return settings_from_dict(json.loads(raw.decode("utf-8")))
+        except (ValueError, RecursionError):
+            try:
+                path.with_suffix(".json.bak").write_bytes(raw)
+            except OSError:
+                pass
             return Settings()
 
     def save_settings(self, s: Settings) -> None:
         _write_json(self.folder / "settings.json", to_dict(s))
 
     def export_profile(self, p: Profile, path: Path) -> None:
-        _write_json(path, to_dict(p))
+        data = to_dict(replace(p, events=[]))
+        del data["events"]
+        _write_json(path, data, p.events)
 
     def import_profile(self, path: Path) -> Profile:
         try:
@@ -92,6 +117,8 @@ class Store:
             raise ValueError("Não foi possível ler o arquivo de perfil") from error
         if max(size, len(data)) > _MAX_IMPORT_BYTES:
             raise ValueError("Arquivo de perfil maior que 200 MB")
+        if data.count(b"{") > 1_000_010 or data.count(b"[") > 100:
+            raise ValueError("Estrutura do perfil excede o limite")
         profile = _read_profile(data)
         profile.id = uuid4().hex
         profile.hotkey = ""

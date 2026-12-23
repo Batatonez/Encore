@@ -237,3 +237,63 @@ def test_zero_duration_forever_yields_and_stops(monkeypatch):
         player.wait(1)
     assert not output.held
     assert finished == [None]
+
+
+def test_short_cycles_last_at_least_10ms_in_every_mode(monkeypatch):
+    for mode in ("count", "time", "forever"):
+        now = 0.0
+        starts = []
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        def progress(cycle):
+            starts.append(now)
+            if mode == "forever" and cycle == 3:
+                player.stop()
+
+        monkeypatch.setattr(player_module, "time", SimpleNamespace(perf_counter=lambda: now, sleep=sleep))
+        player = Player(Output(), on_progress=progress)
+        player.play([Event(0.001, "move")], Playback(mode=mode, count=2, seconds=0.015))
+        player.wait(1)
+        assert starts == ([0, 0.01, 0.02] if mode == "forever" else [0, 0.01])
+        assert now == 0.02
+
+
+def test_cleanup_releases_buttons_at_last_mouse_position():
+    output = Output()
+    scroll = Event(0, "scroll", x=-11, y=92, dy=1)
+    player = Player(output)
+    player.play([BUTTON, scroll, KEY], Playback())
+    player.wait(1)
+    assert output.events[-1] == replace(BUTTON, x=scroll.x, y=scroll.y, pressed=False)
+
+
+def test_ready_waits_once_and_is_bounded_and_cancelable(monkeypatch):
+    for outcome in ("ready", "timeout", "canceled"):
+        now = 0.0
+        sent = []
+        checks = []
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        def ready():
+            checks.append(now)
+            if outcome == "canceled":
+                player.stop()
+            return outcome == "ready" and now >= 0.03
+
+        monkeypatch.setattr(player_module, "time", SimpleNamespace(perf_counter=lambda: now, sleep=sleep))
+        player = Player(SimpleNamespace(send=lambda event: sent.append(now)), ready=ready)
+        player.play([Event(0, "move")], Playback(count=2))
+        player.wait(1)
+        assert not player.active
+        if outcome == "canceled":
+            assert sent == []
+        else:
+            start = 0.03 if outcome == "ready" else 2
+            assert sent == pytest.approx([start, start + 0.01])
+            assert checks[-1] <= sent[0]

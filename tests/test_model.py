@@ -67,3 +67,34 @@ def test_settings_validation_rules():
     for data in cases:
         with pytest.raises(ValueError):
             settings_from_dict(data)
+
+
+def test_import_validates_event_coordinates_scroll_and_key():
+    profile = sample()
+    event = Event(0, "key", x=-(2**31), y=2**31 - 1, dx=-1000, dy=1000, key="vk:57357")
+    profile.events = [event]
+    data = to_dict(profile)
+    assert profile_from_dict(data).events == [event]
+    for field, value in (("x", -(2**31) - 1), ("y", 2**31), ("dx", -1001), ("dy", 1001),
+                         ("key", "unknown"), ("key", "vk:0"), ("key", "vk:255"), ("key", "vk:57358")):
+        data["events"] = [dict(to_dict(event), **{field: value})]
+        with pytest.raises(ValueError):
+            profile_from_dict(data)
+    for key in ("print_screen", "f24", "vk:1", "vk:254"):
+        data["events"] = [dict(to_dict(event), key=key)]
+        assert profile_from_dict(data).events[0].key == key
+
+
+def test_settings_accept_extra_fields_and_default_missing_fields_and_empty_stop():
+    assert settings_from_dict({"stop_hotkey": "", "countdown": 1, "new": True}) == Settings(countdown=1)
+
+
+def test_event_serialization_does_not_use_asdict(monkeypatch):
+    def unexpected_asdict(event):
+        pytest.fail("Evento serializado com asdict")
+
+    monkeypatch.setattr("encore.model.asdict", unexpected_asdict)
+    assert to_dict(Event(1, "move", x=2, y=3)) == {
+        "t": 1, "kind": "move", "x": 2, "y": 3, "button": "",
+        "pressed": False, "dx": 0, "dy": 0, "key": "",
+    }

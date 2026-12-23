@@ -8,10 +8,11 @@ from .model import Event, Playback
 
 
 class Player:
-    def __init__(self, output, on_progress=None, on_finish=None):
+    def __init__(self, output, on_progress=None, on_finish=None, ready=None):
         self._output = output
         self._on_progress = on_progress
         self._on_finish = on_finish
+        self._ready = ready
         self._lock = Lock()
         self._thread: Thread | None = None
         self._cancel = Signal()
@@ -60,6 +61,11 @@ class Player:
         error = None
         try:
             if events:
+                if self._ready is not None:
+                    deadline = time.perf_counter() + 2
+                    while not self._cancel.is_set() and time.perf_counter() < deadline:
+                        if self._ready() or self._wait_until(min(time.perf_counter() + 0.01, deadline)):
+                            break
                 self._repeat(events, playback)
         except Exception as exc:
             error = exc
@@ -76,22 +82,26 @@ class Player:
             if self._on_progress is not None:
                 self._on_progress(cycle)
             self._play_cycle(events, playback.speed, started, deadline)
+            self._wait_until(started + 0.01)
             if playback.mode == "count" and cycle >= playback.count:
                 return
-            if events[-1].t == 0 and playback.mode != "count":
-                self._wait_until(min(time.perf_counter() + 0.01, deadline))
             cycle += 1
 
     def _play_cycle(
         self, events: tuple[Event, ...], speed: float, started: float, deadline: float
     ) -> None:
         held: dict[tuple[str, str], Event] = {}
+        position = (0, 0)
         error = None
         try:
             for event in events:
                 target = min(started + event.t / speed, deadline)
                 if self._wait_until(target) or time.perf_counter() >= deadline:
                     break
+                if event.kind == "wait":
+                    continue
+                if event.kind in ("move", "button", "scroll"):
+                    position = (event.x, event.y)
                 if event.kind in ("key", "button"):
                     control = (event.kind, event.key if event.kind == "key" else event.button)
                     if event.pressed:
@@ -106,6 +116,8 @@ class Player:
         finally:
             for event in reversed(held.values()):
                 try:
+                    if event.kind == "button":
+                        event = replace(event, x=position[0], y=position[1])
                     self._output.send(replace(event, pressed=False))
                 except Exception as exc:
                     if error is None:

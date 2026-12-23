@@ -8,6 +8,21 @@ import re
 from typing import Any
 
 
+MODIFIER_KEYS = {
+    name: modifier
+    for modifier in ("ctrl", "alt", "shift", "cmd")
+    for name in (modifier, f"{modifier}_l", f"{modifier}_r")
+}
+MODIFIER_KEYS["alt_gr"] = "alt"
+_KEY_NAMES = MODIFIER_KEYS.keys() | {
+    "backspace", "caps_lock", "delete", "down", "end", "enter", "esc", "home",
+    "left", "page_down", "page_up", "right", "space", "tab", "up", "insert",
+    "menu", "num_lock", "pause", "print_screen", "scroll_lock", "media_play_pause",
+    "media_stop", "media_volume_mute", "media_volume_down", "media_volume_up",
+    "media_previous", "media_next", *(f"f{i}" for i in range(1, 25)),
+}
+
+
 @dataclass(frozen=True)
 class Event:
     t: float
@@ -119,8 +134,17 @@ def _event(value: Any) -> Event:
     button, key = _text(d["button"], "Botão"), _text(d["key"], "Tecla")
     if type(d["pressed"]) is not bool:
         _fail("Estado de tecla inválido")
-    if t < 0 or kind not in ("move", "button", "scroll", "key"):
+    if t < 0 or kind not in ("move", "button", "scroll", "key", "wait"):
         _fail("Evento inválido")
+    if not (-2**31 <= x < 2**31 and -2**31 <= y < 2**31):
+        _fail("Posição fora do limite")
+    if not (-1000 <= dx <= 1000 and -1000 <= dy <= 1000):
+        _fail("Rolagem fora do limite")
+    if key and key not in _KEY_NAMES:
+        if not re.fullmatch(r"vk:(?:[0-9]{1,3}|57357)", key) or not (
+            1 <= int(key[3:]) <= 254 or key == "vk:57357"
+        ):
+            _fail("Tecla inválida")
     if button not in ("", "left", "right", "middle", "x1", "x2"):
         _fail("Botão inválido")
     if kind == "button" and button == "" or kind == "key" and not key:
@@ -130,7 +154,9 @@ def _event(value: Any) -> Event:
 
 def to_dict(obj: Event | Playback | Profile | Settings) -> dict:
     if isinstance(obj, Event):
-        return asdict(obj)
+        return {"t": obj.t, "kind": obj.kind, "x": obj.x, "y": obj.y,
+                "button": obj.button, "pressed": obj.pressed, "dx": obj.dx,
+                "dy": obj.dy, "key": obj.key}
     if isinstance(obj, Playback):
         return asdict(obj)
     if isinstance(obj, Settings):
@@ -166,15 +192,15 @@ def profile_from_dict(value: Any) -> Profile:
 
 
 def settings_from_dict(value: Any) -> Settings:
-    d = _mapping(value)
-    expected = {"record_hotkey", "play_hotkey", "stop_hotkey", "countdown", "always_on_top", "last_profile"}
-    if set(d) != expected:
-        _fail("Configurações inválidas")
+    data = _mapping(value)
+    defaults = to_dict(Settings())
+    d = {key: data.get(key, default) for key, default in defaults.items()}
     countdown = _int(d["countdown"], "Contagem")
     if not 0 <= countdown <= 10:
         _fail("Contagem fora do limite")
     if type(d["always_on_top"]) is not bool:
         _fail("Opção inválida")
     last = _text(d["last_profile"], "Perfil recente")
+    stop = _hotkey(d["stop_hotkey"], "Atalho") or defaults["stop_hotkey"]
     return Settings(_hotkey(d["record_hotkey"], "Atalho"), _hotkey(d["play_hotkey"], "Atalho"),
-                    _hotkey(d["stop_hotkey"], "Atalho"), countdown, d["always_on_top"], last)
+                    stop, countdown, d["always_on_top"], last)
