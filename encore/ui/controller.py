@@ -1,0 +1,501 @@
+"""Estados do Encore: liga gravador, repetidor, atalhos e disco à janela."""
+
+import re
+import time
+from dataclasses import replace
+from enum import Enum, auto
+from pathlib import Path
+from uuid import uuid4
+
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+
+from encore.model import Event, Playback, Profile
+
+MAX_EVENTS = 1_000_000  # limite do formato, ver encore/model.py
+
+GENERAL_HOTKEYS = {
+    "stop_hotkey": "Parada de emergência",
+    "record_hotkey": "Gravar",
+    "play_hotkey": "Repetir",
+}
+
+_KEY_NAMES = {
+    "tab": "Tab", "esc": "Esc",
+    "ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "space": "Espaço", "enter": "Enter",
+    "backspace": "Backspace", "delete": "Delete", "insert": "Insert", "home": "Home",
+    "end": "End", "page_up": "Page Up", "page_down": "Page Down", "up": "Seta para cima",
+    "down": "Seta para baixo", "left": "Seta para a esquerda", "right": "Seta para a direita",
+    "print_screen": "Print Screen", "pause": "Pause", "caps_lock": "Caps Lock",
+    "num_lock": "Num Lock", "scroll_lock": "Scroll Lock", "menu": "Menu",
+    "vk:106": "Num *", "vk:107": "Num +", "vk:109": "Num -", "vk:110": "Num ,",
+    "vk:111": "Num /", f"vk:{0xE00D}": "Num Enter",
+    **{f"vk:{96 + n}": f"Num {n}" for n in range(10)},
+}
+
+
+class State(Enum):
+    IDLE = auto()
+    COUNTDOWN = auto()
+    RECORDING = auto()
+    PLAYING = auto()
+
+
+def format_hotkey(combo: str) -> str:
+    def name(key: str) -> str:
+        if key in _KEY_NAMES:
+            return _KEY_NAMES[key]
+        if key.startswith("vk:"):
+            return f"Tecla {key[3:]}"
+        return key.upper() if len(key) <= 3 else key.replace("_", " ").capitalize()
+
+    return " + ".join(name(key) for key in combo.split("+")) if combo else ""
+
+
+def _covers(emergency: str, combo: str) -> bool:
+    """A emergência dispara mesmo com modificadores a mais: F10 também toma Ctrl + F10."""
+    *required, key = emergency.split("+")
+    *mods, other = combo.split("+")
+    return bool(key) and key == other and set(required) <= set(mods)
+
+
+def duration(profile: Profile) -> float:
+    return profile.events[-1].t if profile.events else 0.0
+
+
+class Controller(QObject):
+    changed = Signal()
+    cycle_changed = Signal()
+    notice = Signal(str, bool)  # texto, é erro
+
+    # Trazem para a thread da interface o que chega das threads do hub e do player.
+    _hotkey_pressed = Signal(str)
+    _hotkey_captured = Signal(str, str)
+    _limit_reached = Signal()
+    _cycle_started = Signal()
+    _play_finished = Signal(object)
+
+    def __init__(self, store, recorder, make_hub, make_player, confirm=None):
+        super().__init__()
+        self.store = store
+        self.recorder = recorder
+        self.confirm = confirm or (lambda title, text, action: False)
+        self.state = State.IDLE
+        self.count_left = 0
+        self.cycle = 0
+        self.capturing = ""
+        self._cycle_queued = False
+        self._asking = False
+        self._target: Profile | None = None
+        self._recorded = 0
+        self._recording_since = 0.0
+        self._hub_ok = False
+        self._unsaved: dict[str, Profile] = {}
+
+        self.settings = store.load_settings()
+        self.profiles: list[Profile] = store.list_profiles()
+        self.current = next(
+            (p for p in self.profiles if p.id == self.settings.last_profile),
+            self.profiles[0] if self.profiles else None)
+
+        self._countdown = QTimer(self, interval=1000)
+        self._countdown.timeout.connect(self._tick)
+        self._save_later = QTimer(self, interval=400, singleShot=True)
+        self._save_later.timeout.connect(self.save_pending)
+
+        queued = Qt.ConnectionType.QueuedConnection
+        self._hotkey_pressed.connect(self._on_hotkey, queued)
+        self._hotkey_captured.connect(self._on_captured, queued)
+        self._limit_reached.connect(self._on_limit, queued)
+        self._cycle_started.connect(self._on_cycle, queued)
+        self._play_finished.connect(self._on_finished, queued)
+
+        self.hub = make_hub(self._hub_event, self._hub_hotkey)
+        self.player = make_player(self._player_progress, self._play_finished.emit)
+
+    # Início e fim
+
+    def start(self) -> None:
+        self._register_hotkeys()
+        try:
+            self.hub.start()
+            self._hub_ok = True
+        except Exception as error:  # o pynput levanta tipos diferentes em cada sistema
+            self.notice.emit(f"Não foi possível ouvir o mouse e o teclado: {error}", True)
+        broken = self.store.broken
+        if broken:
+            names = ", ".join(path.name for path in broken[:2])
+            count = "1 perfil não pôde ser lido" if len(broken) == 1 else (
+                f"{len(broken)} perfis não puderam ser lidos")
+            self.notice.emit(f"{count}. Os arquivos continuam na pasta: {names}", True)
+
+    def shutdown(self) -> None:
+        self.stop_all()
+        self.player.stop()
+        self.player.wait(2)
+        self.hub.stop()
+        self.save_pending()
+
+    # Chamados nas threads do hub e do player: nada aqui pode demorar
+
+    def _hub_event(self, event: Event) -> None:
+        if self.recorder.active:
+            self.recorder.feed(event)
+            self._recorded += 1
+            if self._recorded == MAX_EVENTS:
+                self._limit_reached.emit()
+
+    def _hub_hotkey(self, combo: str) -> None:
+        if combo == self.settings.stop_hotkey:
+            self.player.stop()  # só sinaliza; não espera a interface
+        self._hotkey_pressed.emit(combo)
+
+    def _player_progress(self, cycle: int) -> None:
+        self.cycle = cycle
+        # Macro muito curto gera milhares de ciclos: um aviso por vez na fila basta.
+        if not self._cycle_queued:
+            self._cycle_queued = True
+            self._cycle_started.emit()
+
+    # Atalhos
+
+    def _on_hotkey(self, combo: str) -> None:
+        settings = self.settings
+        if combo == settings.stop_hotkey:
+            self.stop_all()
+            if self.capturing:  # a emergência passa por cima da captura
+                self.hub.cancel_capture()
+                self._on_captured(self.capturing, combo)
+        elif combo == settings.record_hotkey:
+            self.toggle_record()
+        elif combo == settings.play_hotkey:
+            self.toggle_play()
+        else:
+            profile = next((p for p in self.profiles if p.hotkey == combo), None)
+            if profile is None:
+                return
+            if self.state is State.IDLE:
+                self.select(profile.id)
+                self.toggle_play()
+            elif self.state is State.PLAYING and profile is self.current:
+                self.toggle_play()
+            else:
+                self.notice.emit("Pare o que está em andamento antes de repetir outro perfil", False)
+
+    def _register_hotkeys(self) -> None:
+        combos = [self.settings.record_hotkey, self.settings.play_hotkey]
+        combos += [p.hotkey for p in self.profiles]
+        self.hub.set_hotkeys([combo for combo in combos if combo],
+                             emergency=self.settings.stop_hotkey)
+
+    def start_capture(self, target: str) -> None:
+        """`target` é um campo de GENERAL_HOTKEYS ou "profile"."""
+        if self.state is not State.IDLE:
+            return
+        self.capturing = target
+        self.hub.capture_hotkey(lambda combo: self._hotkey_captured.emit(target, combo))
+        self.changed.emit()
+
+    def cancel_capture(self) -> None:
+        if self.capturing:
+            self.capturing = ""
+            self.hub.cancel_capture()
+            self.changed.emit()
+
+    def _on_captured(self, target: str, combo: str) -> None:
+        if target != self.capturing:
+            return
+        self.capturing = ""
+        if combo != "esc":
+            self.set_hotkey(target, combo)
+        self.changed.emit()
+
+    def set_hotkey(self, target: str, combo: str) -> bool:
+        owner = self._hotkey_owner(target, combo) if combo else ""
+        if owner:
+            self.notice.emit(f"{format_hotkey(combo)} já está em uso: {owner}", True)
+            return False
+        if target == "profile":
+            self.current.hotkey = combo
+            self._save_soon(self.current)
+        else:
+            setattr(self.settings, target, combo)
+            self._save_settings()
+        self._register_hotkeys()
+        self.changed.emit()
+        return True
+
+    def _hotkey_owner(self, target: str, combo: str) -> str:
+        def clashes(other: str) -> bool:
+            if target == "stop_hotkey":
+                return _covers(combo, other)
+            return combo == other
+
+        if target != "stop_hotkey" and _covers(self.settings.stop_hotkey, combo):
+            return GENERAL_HOTKEYS["stop_hotkey"]
+        for field in ("record_hotkey", "play_hotkey"):
+            if field != target and clashes(getattr(self.settings, field)):
+                return GENERAL_HOTKEYS[field]
+        for profile in self.profiles:
+            if clashes(profile.hotkey) and not (target == "profile" and profile is self.current):
+                return f"perfil {profile.name}"
+        return ""
+
+    # Gravar
+
+    @property
+    def elapsed(self) -> float:
+        return time.monotonic() - self._recording_since
+
+    @property
+    def shown_name(self) -> str:
+        profile = self._target or self.current
+        return profile.name if profile else ""
+
+    def toggle_record(self, by_click: bool = False) -> None:
+        if self.state is State.RECORDING:
+            self._finish_recording(drop_last_click=by_click)
+        elif self.state is State.COUNTDOWN:
+            self._cancel_countdown()
+        elif self.state is State.PLAYING:
+            self.notice.emit("Pare a repetição antes de gravar", False)
+        elif not self._hub_ok:
+            self.notice.emit("Sem acesso ao mouse e ao teclado. Feche e abra o Encore", True)
+        elif not self._asking:
+            profile = self.current
+            if profile and profile.events and not self._confirm_overwrite(profile):
+                return
+            # A pergunta deixa os atalhos vivos: algo pode ter mudado enquanto isso.
+            if self.state is not State.IDLE or self.current is not profile:
+                return
+            self.cancel_capture()
+            self.save_pending()
+            self._target = profile or self._blank_profile()
+            self.count_left = self.settings.countdown
+            if self.count_left:
+                self.state = State.COUNTDOWN
+                self._countdown.start()
+                self.changed.emit()
+            else:
+                self._begin_recording()
+
+    def _confirm_overwrite(self, profile: Profile) -> bool:
+        self._asking = True
+        try:
+            return self.confirm(
+                "Gravar por cima?",
+                f"O macro atual de {profile.name} será substituído pela nova gravação.",
+                "Gravar por cima")
+        finally:
+            self._asking = False
+
+    def _tick(self) -> None:
+        self.count_left -= 1
+        if self.count_left > 0:
+            self.changed.emit()
+        else:
+            self._countdown.stop()
+            self._begin_recording()
+
+    def _cancel_countdown(self) -> None:
+        self._countdown.stop()
+        self._target = None
+        self.state = State.IDLE
+        self.changed.emit()
+
+    def _begin_recording(self) -> None:
+        self._recorded = 0
+        self._recording_since = time.monotonic()
+        self.recorder.start()
+        self.state = State.RECORDING
+        self.changed.emit()
+
+    def _on_limit(self) -> None:
+        if self.state is State.RECORDING:
+            self._finish_recording(drop_last_click=False)
+            self.notice.emit("A gravação chegou ao tamanho máximo e parou. O macro foi salvo", False)
+
+    def _finish_recording(self, drop_last_click: bool) -> None:
+        events = self.recorder.stop(drop_last_click=drop_last_click)[:MAX_EVENTS]
+        target, self._target = self._target, None
+        self.state = State.IDLE
+        if events:
+            target.events = events
+            if target in self.profiles:
+                self.select(target.id)
+            else:
+                self._add(target)
+            self._save_soon(target)
+            self.save_pending()
+        else:
+            kept = ". O macro anterior continua salvo" if target.events else ""
+            self.notice.emit(f"Nada foi gravado{kept}", False)
+        self.changed.emit()
+
+    # Repetir
+
+    def toggle_play(self) -> None:
+        if self.state is State.PLAYING:
+            self.player.stop()
+        elif self.state is not State.IDLE:
+            self.notice.emit("Pare a gravação antes de repetir", False)
+        elif self.current is None or not self.current.events:
+            self.notice.emit("Este perfil ainda não tem macro. Grave um primeiro"
+                             if self.current else "Grave um macro primeiro", False)
+        else:
+            self.cancel_capture()
+            self.save_pending()
+            self.cycle = 1
+            self.state = State.PLAYING
+            self.changed.emit()
+            try:
+                self.player.play(self.current.events, self.current.playback)
+            except Exception as error:
+                self._on_finished(error)
+
+    def _on_cycle(self) -> None:
+        self._cycle_queued = False
+        self.cycle_changed.emit()
+
+    def _on_finished(self, error: Exception | None) -> None:
+        self.player.wait(1)  # on_finish roda um instante antes de a thread acabar
+        self.state = State.IDLE
+        if error is not None:
+            self.notice.emit(f"A repetição parou por causa de um erro: {error}", True)
+        self.changed.emit()
+
+    def stop_all(self) -> None:
+        """Parada de emergência."""
+        if self.state is State.COUNTDOWN:
+            self._cancel_countdown()
+        elif self.state is State.RECORDING:
+            self._finish_recording(drop_last_click=False)
+        elif self.state is State.PLAYING:
+            self.player.stop()
+
+    # Perfis
+
+    def _blank_profile(self) -> Profile:
+        names = {p.name for p in self.profiles}
+        number = 1
+        while f"Macro {number}" in names:
+            number += 1
+        return Profile(f"Macro {number}", uuid4().hex)
+
+    def _add(self, profile: Profile) -> None:
+        self.profiles.append(profile)
+        self._sort()
+        self.select(profile.id)
+
+    def _sort(self) -> None:
+        self.profiles.sort(key=lambda p: p.name.casefold())
+
+    def select(self, profile_id: str) -> None:
+        if self.state is not State.IDLE:
+            return
+        self.cancel_capture()
+        self.current = next((p for p in self.profiles if p.id == profile_id), None)
+        last = self.current.id if self.current else ""
+        if self.settings.last_profile != last:
+            self.settings.last_profile = last
+            self._save_settings()
+        self.changed.emit()
+
+    def new_profile(self) -> None:
+        profile = self._blank_profile()
+        self._add(profile)
+        self._save_soon(profile)
+
+    def duplicate_profile(self) -> None:
+        source = self.current
+        name = f"{source.name[:52].rstrip()} (cópia)"
+        profile = replace(source, name=name, id=uuid4().hex, hotkey="",
+                          playback=replace(source.playback), events=list(source.events))
+        self._add(profile)
+        self._save_soon(profile)
+
+    def rename_profile(self, name: str) -> None:
+        name = name.strip()[:60].rstrip()
+        if self.current and name and name != self.current.name:
+            self.current.name = name
+            self._sort()
+            self._save_soon(self.current)
+        self.changed.emit()
+
+    def delete_profile(self) -> None:
+        profile = self.current
+        if not self.confirm("Excluir perfil?",
+                            f"{profile.name} e o macro dele serão apagados. Não dá para desfazer.",
+                            "Excluir"):
+            return
+        if self.state is not State.IDLE or profile is not self.current:
+            self.notice.emit("O perfil não foi excluído porque estava em uso", False)
+            return
+        try:
+            self.store.delete_profile(profile.id)
+        except (OSError, ValueError):
+            self.notice.emit("Não foi possível excluir o perfil. Verifique a permissão da pasta", True)
+            return
+        self._unsaved.pop(profile.id, None)
+        index = self.profiles.index(profile)
+        self.profiles.remove(profile)
+        near = self.profiles[min(index, len(self.profiles) - 1)].id if self.profiles else ""
+        self.select(near)
+        self._register_hotkeys()
+
+    def import_profile(self, path: Path) -> None:
+        try:
+            profile = self.store.import_profile(path)
+        except ValueError as error:
+            self.notice.emit(f"Não foi possível importar: {error}", True)
+        except OSError:
+            self.notice.emit("Não foi possível salvar o perfil importado. Verifique o espaço em disco", True)
+        else:
+            self._add(profile)
+            self.notice.emit(f"{profile.name} foi importado", False)
+            self.changed.emit()
+
+    def export_profile(self, profile: Profile, path: Path) -> None:
+        try:
+            self.store.export_profile(profile, path)
+        except (OSError, ValueError):
+            self.notice.emit("Não foi possível exportar. Verifique a pasta escolhida", True)
+        else:
+            self.notice.emit(f"{profile.name} foi exportado", False)
+
+    def export_filename(self) -> str:
+        return re.sub(r'[<>:"/\\|?*]', "_", self.current.name) + ".json"
+
+    def set_playback(self, **values) -> None:
+        playback: Playback = self.current.playback
+        self.current.playback = replace(playback, **values)
+        self._save_soon(self.current)
+        self.changed.emit()
+
+    # Salvar
+
+    def set_setting(self, field: str, value) -> None:
+        setattr(self.settings, field, value)
+        self._save_settings()
+        self.changed.emit()
+
+    def _save_settings(self) -> None:
+        try:
+            self.store.save_settings(self.settings)
+        except OSError:
+            self.notice.emit("Não foi possível salvar as configurações. Verifique o espaço em disco", True)
+
+    def _save_soon(self, profile: Profile) -> None:
+        # Espera um pouco: segurar o botão de um ajuste não regrava o macro a cada passo.
+        self._unsaved[profile.id] = profile
+        self._save_later.start()
+
+    def save_pending(self) -> bool:
+        self._save_later.stop()
+        for profile in list(self._unsaved.values()):
+            try:
+                self.store.save_profile(profile)
+                del self._unsaved[profile.id]
+            except (OSError, ValueError):
+                self.notice.emit(
+                    f"Não foi possível salvar {profile.name}. Verifique o espaço em disco", True)
+        return not self._unsaved
