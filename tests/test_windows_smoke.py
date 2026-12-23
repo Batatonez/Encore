@@ -4,7 +4,6 @@ import ctypes
 import statistics
 import sys
 import time
-from threading import Event as Signal
 
 import pytest
 
@@ -63,36 +62,51 @@ def test_output_keys_have_expected_real_hook_metadata():
     from pynput import keyboard
 
     observed = []
-    ready = Signal()
+    warming_up = True
 
     def event_filter(message, data):
         if message in (0x100, 0x101, 0x104, 0x105):
-            observed.append((data.vkCode, data.scanCode, data.flags, message))
-            if len(observed) >= 12:
-                ready.set()
+            if warming_up or data.vkCode != 135:
+                observed.append((data.vkCode, data.scanCode, data.flags, message))
         return True
 
     listener = keyboard.Listener(win32_event_filter=event_filter)
     output = Output()
-    keys = (("vk:65", 65, False), ("left", 37, True), ("delete", 46, True),
-            ("ctrl_r", 17, True), ("shift_l", 160, False), ("vk:97", 97, False))
+    keys = (
+        ("vk:65", (65,), False), ("left", (37,), True), ("delete", (46,), True),
+        ("up", (38,), True), ("insert", (45,), True), ("home", (36,), True),
+        ("page_down", (34,), True), ("vk:111", (111,), True),
+        ("ctrl_r", (163,), True), ("shift_l", (160,), False), ("vk:97", (97, 35), False),
+    )
     listener.start()
     listener.wait()
     try:
+        def warm_up():
+            if any(vk == 135 and message in (0x101, 0x105) for vk, _, _, message in observed):
+                return True
+            output.send(Event(0, "key", key="f24", pressed=True))
+            output.send(Event(0, "key", key="f24", pressed=False))
+            return False
+
+        assert _eventually(warm_up, timeout=2), f"hook did not see F24 release: {observed!r}"
+        warming_up = False
+        observed.clear()
         for name, _, _ in keys:
             output.send(Event(0, "key", key=name, pressed=True))
             output.send(Event(0, "key", key=name, pressed=False))
-        assert ready.wait(2), f"hook saw only {len(observed)}/12 key transitions: {observed!r}"
-        for name, vk, extended in keys:
-            pair = [entry for entry in observed if entry[0] == vk]
-            assert len(pair) == 2, f"{name}: expected press and release for VK {vk}; got {pair!r}"
-            for actual_vk, scan, flags, message in pair:
-                assert scan != 0, f"{name} message 0x{message:x}: zero scan code, hook data={pair!r}"
-                assert flags & 0x10, f"{name} message 0x{message:x}: missing LLKHF_INJECTED, flags=0x{flags:x}"
-                assert bool(flags & 0x01) is extended, (
-                    f"{name} message 0x{message:x}: extended flag mismatch; "
-                    f"expected {extended}, flags=0x{flags:x}"
-                )
+        expected = [(name, vks, extended, released)
+                    for name, vks, extended in keys for released in (False, True)]
+        _eventually(lambda: len(observed) >= len(expected), timeout=2)
+        assert len(observed) == len(expected), f"expected {len(expected)} transitions, got {observed!r}"
+        for (name, vks, extended, released), entry in zip(expected, observed):
+            vk, scan, flags, message = entry
+            assert vk in vks, f"{name}: expected VK in {vks}, got {entry!r}"
+            assert message in ((0x101, 0x105) if released else (0x100, 0x104)), (
+                f"{name}: unexpected transition {entry!r}"
+            )
+            assert scan != 0, f"{name}: zero scan code, got {entry!r}"
+            assert flags & 0x10, f"{name}: missing LLKHF_INJECTED, got {entry!r}"
+            assert bool(flags & 0x01) is extended, f"{name}: expected extended={extended}, got {entry!r}"
     finally:
         for name, _, _ in keys:
             output.send(Event(0, "key", key=name, pressed=False))
