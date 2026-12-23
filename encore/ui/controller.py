@@ -58,6 +58,11 @@ def _covers(emergency: str, combo: str) -> bool:
     return bool(key) and key == other and set(required) <= set(mods)
 
 
+def _names(names: list[str]) -> str:
+    rest = f" e mais {len(names) - 3}" if len(names) > 3 else ""
+    return ", ".join(names[:3]) + rest
+
+
 def duration(profile: Profile) -> float:
     return profile.events[-1].t if profile.events else 0.0
 
@@ -66,6 +71,8 @@ class Controller(QObject):
     changed = Signal()
     cycle_changed = Signal()
     notice = Signal(str, bool)  # texto, é erro
+    emergency = Signal()  # a janela fecha a pergunta que estiver aberta
+    ready_to_close = Signal()
 
     # Trazem para a thread da interface o que chega das threads do hub e do player.
     _hotkey_pressed = Signal(str)
@@ -86,9 +93,14 @@ class Controller(QObject):
         self._cycle_queued = False
         self._asking = False
         self._target: Profile | None = None
-        self._recorded = 0
         self._recording_since = 0.0
         self._hub_ok = False
+        # Emergências apertadas (só a thread do hub soma) e tratadas (só a da interface).
+        self._stops_pressed = 0
+        self._stops_handled = 0
+        self._closing = False
+        self._closed = False
+        self._closing_since = 0.0
         self._unsaved: dict[str, Profile] = {}
 
         self.settings = store.load_settings()
@@ -101,6 +113,8 @@ class Controller(QObject):
         self._countdown.timeout.connect(self._tick)
         self._save_later = QTimer(self, interval=400, singleShot=True)
         self._save_later.timeout.connect(self.save_pending)
+        self._close_check = QTimer(self, interval=50)
+        self._close_check.timeout.connect(self._check_close)
 
         queued = Qt.ConnectionType.QueuedConnection
         self._hotkey_pressed.connect(self._on_hotkey, queued)
@@ -115,37 +129,109 @@ class Controller(QObject):
     # Início e fim
 
     def start(self) -> None:
+        problems = self._fix_hotkeys()
+        broken = [path.name for path in self.store.broken]
+        if broken:
+            count = "1 perfil não pôde ser lido" if len(broken) == 1 else (
+                f"{len(broken)} perfis não puderam ser lidos")
+            problems.append(f"{count}. Os arquivos continuam na pasta: {_names(broken)}")
+        problems += self._start_hub()
+        if problems:
+            self.notice.emit("\n".join(problems), True)
+        self.changed.emit()
+
+    def _start_hub(self) -> list[str]:
         self._register_hotkeys()
         try:
             self.hub.start()
-            self._hub_ok = True
         except Exception as error:  # o pynput levanta tipos diferentes em cada sistema
-            self.notice.emit(f"Não foi possível ouvir o mouse e o teclado: {error}", True)
-        broken = self.store.broken
-        if broken:
-            names = ", ".join(path.name for path in broken[:2])
-            count = "1 perfil não pôde ser lido" if len(broken) == 1 else (
-                f"{len(broken)} perfis não puderam ser lidos")
-            self.notice.emit(f"{count}. Os arquivos continuam na pasta: {names}", True)
+            self._hub_ok = False
+            return ["Não foi possível ouvir o mouse e o teclado, então os atalhos não funcionam. "
+                    f"Feche e abra o Encore. Detalhe: {error}"]
+        self._hub_ok = True
+        return []
 
-    def shutdown(self) -> None:
+    def _fix_hotkeys(self) -> list[str]:
+        """Desfaz conflitos que vieram do disco, onde a tela não pôde recusar."""
+        settings = self.settings
+        stop = settings.stop_hotkey
+        general = [settings.record_hotkey, settings.play_hotkey]
+        problems = []
+        if (general[0] and general[0] == general[1]) or any(_covers(stop, key) for key in general):
+            # F10 fica livre justamente quando a emergência ocupa F8 ou F9.
+            general = ["f10" if _covers(stop, key) else key for key in ("f8", "f9")]
+            settings.record_hotkey, settings.play_hotkey = general
+            self._save_settings()
+            problems.append("Os atalhos gerais estavam em conflito. Agora Gravar é "
+                            f"{format_hotkey(general[0])} e Repetir é {format_hotkey(general[1])}")
+        taken = set(general)
+        cleared = []
+        for profile in self.profiles:
+            if profile.hotkey in taken or _covers(stop, profile.hotkey):
+                if profile.hotkey:
+                    profile.hotkey = ""
+                    self._save_soon(profile)
+                    cleared.append(profile.name)
+            else:
+                taken.add(profile.hotkey)
+        if cleared:
+            problems.append(f"Atalho em conflito removido de: {_names(cleared)}")
+        return problems
+
+    def close(self) -> bool:
+        """Verdadeiro se já pode fechar. Se não, `ready_to_close` avisa quando puder."""
+        if self._closed or self._closing:
+            return self._closed
+        self._closing = True
         self.stop_all()
+        if not self.save_pending() and not self.confirm(
+                "Fechar sem salvar?",
+                "A última mudança não pôde ser salva em disco e será perdida.",
+                "Fechar mesmo assim"):
+            self._closing = False
+            return False
         self.player.stop()
-        self.player.wait(2)
+        if not self.player.active:
+            self._finish_close()
+        else:
+            self._closing_since = time.monotonic()
+            self._close_check.start()
+        return self._closed
+
+    def _check_close(self) -> None:
+        if not self.player.active:
+            self._finish_close()
+            self.ready_to_close.emit()
+        elif self._closing_since and time.monotonic() - self._closing_since > 2:
+            self._closing_since = 0.0  # avisa uma vez só
+            self.notice.emit("Soltando as teclas do macro antes de fechar", False)
+
+    def _finish_close(self) -> None:
+        self._close_check.stop()
         self.hub.stop()
         self.save_pending()
+        self._closed = True
+
+    def shutdown(self) -> None:
+        """Fim do processo sem passar pela janela: aqui só resta esperar."""
+        if self._closed:
+            return
+        self._closing = True
+        self.stop_all()
+        self.player.stop()
+        self.player.wait()
+        self._finish_close()
 
     # Chamados nas threads do hub e do player: nada aqui pode demorar
 
     def _hub_event(self, event: Event) -> None:
         if self.recorder.active:
-            self.recorder.feed(event)
-            self._recorded += 1
-            if self._recorded == MAX_EVENTS:
+            if self.recorder.feed(event) == MAX_EVENTS:
                 self._limit_reached.emit()
 
     def _hub_hotkey(self, combo: str) -> None:
         if combo == self.settings.stop_hotkey:
+            self._stops_pressed += 1
             self.player.stop()  # só sinaliza; não espera a interface
         self._hotkey_pressed.emit(combo)
 
@@ -158,13 +244,22 @@ class Controller(QObject):
 
     # Atalhos
 
+    @property
+    def _stop_pending(self) -> bool:
+        """A emergência foi apertada e a interface, ocupada, ainda não tratou."""
+        return self._stops_pressed != self._stops_handled
+
     def _on_hotkey(self, combo: str) -> None:
         settings = self.settings
         if combo == settings.stop_hotkey:
+            self._stops_handled += 1
+            self.emergency.emit()
             self.stop_all()
             if self.capturing:  # a emergência passa por cima da captura
                 self.hub.cancel_capture()
                 self._on_captured(self.capturing, combo)
+        elif self._closing:
+            return
         elif combo == settings.record_hotkey:
             self.toggle_record()
         elif combo == settings.play_hotkey:
@@ -251,7 +346,17 @@ class Controller(QObject):
         profile = self._target or self.current
         return profile.name if profile else ""
 
+    def _ask(self, title: str, text: str, action: str) -> bool:
+        self._asking = True
+        try:
+            accepted = self.confirm(title, text, action)
+        finally:
+            self._asking = False
+        return accepted and not self._stop_pending and not self._closing
+
     def toggle_record(self, by_click: bool = False) -> None:
+        if self._closing:
+            return
         if self.state is State.RECORDING:
             self._finish_recording(drop_last_click=by_click)
         elif self.state is State.COUNTDOWN:
@@ -262,13 +367,18 @@ class Controller(QObject):
             self.notice.emit("Sem acesso ao mouse e ao teclado. Feche e abra o Encore", True)
         elif not self._asking:
             profile = self.current
-            if profile and profile.events and not self._confirm_overwrite(profile):
+            if profile and profile.events and not self._ask(
+                    "Gravar por cima?",
+                    f"O macro atual de {profile.name} será substituído pela nova gravação.",
+                    "Gravar por cima"):
                 return
             # A pergunta deixa os atalhos vivos: algo pode ter mudado enquanto isso.
             if self.state is not State.IDLE or self.current is not profile:
                 return
             self.cancel_capture()
             self.save_pending()
+            if self._stop_pending:
+                return
             self._target = profile or self._blank_profile()
             self.count_left = self.settings.countdown
             if self.count_left:
@@ -277,16 +387,6 @@ class Controller(QObject):
                 self.changed.emit()
             else:
                 self._begin_recording()
-
-    def _confirm_overwrite(self, profile: Profile) -> bool:
-        self._asking = True
-        try:
-            return self.confirm(
-                "Gravar por cima?",
-                f"O macro atual de {profile.name} será substituído pela nova gravação.",
-                "Gravar por cima")
-        finally:
-            self._asking = False
 
     def _tick(self) -> None:
         self.count_left -= 1
@@ -303,7 +403,6 @@ class Controller(QObject):
         self.changed.emit()
 
     def _begin_recording(self) -> None:
-        self._recorded = 0
         self._recording_since = time.monotonic()
         self.recorder.start()
         self.state = State.RECORDING
@@ -334,23 +433,32 @@ class Controller(QObject):
     # Repetir
 
     def toggle_play(self) -> None:
+        if self._closing:
+            return
         if self.state is State.PLAYING:
             self.player.stop()
         elif self.state is not State.IDLE:
             self.notice.emit("Pare a gravação antes de repetir", False)
+        elif not self._hub_ok:
+            self.notice.emit("Sem acesso ao mouse e ao teclado. Feche e abra o Encore", True)
         elif self.current is None or not self.current.events:
             self.notice.emit("Este perfil ainda não tem macro. Grave um primeiro"
                              if self.current else "Grave um macro primeiro", False)
         else:
             self.cancel_capture()
             self.save_pending()
+            if self._stop_pending:
+                return
             self.cycle = 1
             self.state = State.PLAYING
-            self.changed.emit()
             try:
                 self.player.play(self.current.events, self.current.playback)
             except Exception as error:
                 self._on_finished(error)
+                return
+            if self._stop_pending:
+                self.player.stop()  # play() apaga uma parada pedida logo antes dele
+            self.changed.emit()
 
     def _on_cycle(self) -> None:
         self._cycle_queued = False
@@ -423,9 +531,9 @@ class Controller(QObject):
 
     def delete_profile(self) -> None:
         profile = self.current
-        if not self.confirm("Excluir perfil?",
-                            f"{profile.name} e o macro dele serão apagados. Não dá para desfazer.",
-                            "Excluir"):
+        if not self._ask("Excluir perfil?",
+                         f"{profile.name} e o macro dele serão apagados. Não dá para desfazer.",
+                         "Excluir"):
             return
         if self.state is not State.IDLE or profile is not self.current:
             self.notice.emit("O perfil não foi excluído porque estava em uso", False)
@@ -443,16 +551,31 @@ class Controller(QObject):
         self._register_hotkeys()
 
     def import_profile(self, path: Path) -> None:
+        if self.state is not State.IDLE:
+            self.notice.emit("Pare o que está em andamento antes de importar", False)
+            return
+        self.cancel_capture()
+        # Ler um arquivo grande prende o Python, e o Windows desliga em silêncio o hook
+        # que demora a responder. Sem hook durante a leitura, não há o que desligar.
+        listening = self._hub_ok
+        if listening:
+            self.hub.stop()
+        error = True
         try:
             profile = self.store.import_profile(path)
-        except ValueError as error:
-            self.notice.emit(f"Não foi possível importar: {error}", True)
+        except ValueError as problem:
+            messages = [f"Não foi possível importar: {problem}"]
         except OSError:
-            self.notice.emit("Não foi possível salvar o perfil importado. Verifique o espaço em disco", True)
+            messages = ["Não foi possível salvar o perfil importado. Verifique o espaço em disco"]
         else:
+            error = False
             self._add(profile)
-            self.notice.emit(f"{profile.name} foi importado", False)
-            self.changed.emit()
+            messages = [f"{profile.name} foi importado"]
+        if listening:
+            problems = self._start_hub()
+            messages += problems
+            error = error or bool(problems)
+        self.notice.emit("\n".join(messages), error)
 
     def export_profile(self, profile: Profile, path: Path) -> None:
         try:

@@ -5,14 +5,14 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
 from encore.model import Event, Playback, Profile, Settings
 from encore.ui.app import prepare
 from encore.ui.controller import Controller, State, format_hotkey
-from encore.ui.widgets import format_time
+from encore.ui.widgets import ConfirmDialog, format_time
 from encore.ui.window import Window
 
 CLICK = [Event(0.0, "button", x=5, y=5, button="left", pressed=True),
@@ -64,6 +64,7 @@ class FakeRecorder:
 
     def feed(self, event_sem_tempo):
         self.fed.append((event_sem_tempo, threading.current_thread()))
+        return len(self.fed)
 
     def stop(self, drop_last_click=False):
         self.active = False
@@ -79,14 +80,18 @@ class FakeHub:
         self.capture = None
         self.running = False
         self.error = None
+        self.calls = []
 
     def start(self):
+        self.calls.append("start")
         if self.error:
             raise self.error
         self.running = True
 
     def stop(self):
+        self.calls.append("stop")
         self.running = False
+        self.capture = None
 
     def set_hotkeys(self, hotkeys, emergency=""):
         self.hotkeys, self.emergency = hotkeys, emergency
@@ -111,6 +116,8 @@ class FakeHub:
 class FakePlayer:
     """stop() só sinaliza; on_finish vem de outra thread."""
 
+    stuck = False  # não termina quando mandam parar
+
     def __init__(self, on_progress, on_finish):
         self.on_progress, self.on_finish = on_progress, on_finish
         self.playing = None
@@ -120,9 +127,13 @@ class FakePlayer:
         self.calls.append("play")
         self.playing = events
 
+    @property
+    def active(self):
+        return self.playing is not None
+
     def stop(self):
         self.calls.append("stop")
-        if self.playing is not None:
+        if self.playing is not None and not self.stuck:
             self.finish()
 
     def finish(self, error=None):
@@ -295,6 +306,17 @@ def test_play_without_macro(control):
     assert "ainda não tem macro" in control.notices[-1][0]
 
 
+def test_play_without_hub_is_refused_but_stopping_is_allowed(control):
+    control._hub_ok = False
+    control.toggle_play()
+    assert control.state is State.IDLE and control.player.playing is None
+    assert control.notices[-1] == ("Sem acesso ao mouse e ao teclado. Feche e abra o Encore", True)
+
+    control.state = State.PLAYING
+    control.toggle_play()
+    assert control.player.calls[-1] == "stop"
+
+
 def test_play_is_refused_while_recording(control):
     record(control)
     control.hub.press("f9")
@@ -460,18 +482,14 @@ def test_emergency_works_with_a_dialog_open(window, control):
 
     def during():
         control.toggle_play()
-        control.hub.press("f10")
-        QTimer.singleShot(50, finish)
-
-    def finish():
         seen.append(control.state)
-        next(w for w in QApplication.topLevelWidgets()
-             if isinstance(w, QDialog) and w.isVisible()).reject()
+        control.hub.press("f10")
 
     QTimer.singleShot(0, during)
-    control.confirm = window.ask
     control.toggle_record()
-    assert seen == [State.IDLE] and control.current.events == CLICK
+    settle()
+    assert seen == [State.PLAYING] and control.state is State.IDLE
+    assert control.current.events == CLICK
 
 
 def test_window_stays_on_screen(window):
@@ -521,8 +539,179 @@ def test_closing_stops_everything_and_saves(window, control):
     control.set_playback(count=3)
     control.toggle_play()
     window.close()
-    assert control.player.calls[-2:] == ["stop", "wait"] and not control.hub.running
+    assert not window.isVisible()
+    assert control.player.calls[-1] == "stop" and not control.hub.running
     assert control.store.saved == [control.current.id]
+
+
+def test_emergency_while_saving_does_not_let_the_macro_start(control):
+    save = control.store.save_profile
+    control.set_playback(count=2)
+    control.store.save_profile = lambda p: (save(p), control.hub.press("f10"))
+    control.toggle_play()
+    assert "play" not in control.player.calls and control.state is State.IDLE
+    settle()
+    control.toggle_play()  # tratada a emergência, volta a repetir
+    assert control.state is State.PLAYING
+
+
+def test_emergency_during_play_call_still_stops(control):
+    play = control.player.play
+
+    def play_and_forget_the_stop(events, playback):
+        control.hub.press("f10")
+        play(events, playback)
+
+    control.player.play = play_and_forget_the_stop
+    control.toggle_play()
+    assert control.player.calls == ["stop", "play", "stop"]
+    settle()
+    assert control.state is State.IDLE
+
+
+@pytest.mark.parametrize("action", ["toggle_record", "delete_profile"])
+def test_emergency_cancels_any_question(window, control, action):
+    QTimer.singleShot(30, lambda: control.hub.press("f10"))
+    getattr(control, action)()  # só volta quando o diálogo fecha
+    assert open_dialogs() == []
+    assert control.state is State.IDLE and control.store.deleted == []
+    assert control.current.events == CLICK
+
+
+def open_dialogs():
+    return [w for w in QApplication.topLevelWidgets() if isinstance(w, QDialog) and w.isVisible()]
+
+
+def test_nothing_starts_while_asking_to_close(window, control):
+    states = []
+
+    def press_everything():
+        for combo in ("f8", "f9", "f7"):
+            control.hub.press(combo)
+        QTimer.singleShot(50, check)
+
+    def check():
+        states.append((control.state, control.current.name, len(open_dialogs())))
+        open_dialogs()[0].reject()
+
+    control.store.fail = True
+    control.set_playback(count=5)
+    QTimer.singleShot(0, press_everything)
+    window.close()
+    assert states == [(State.IDLE, "Login", 1)]
+    assert window.isVisible() and control.hub.running
+    control.store.fail = False
+    control.hub.press("f9")  # desistiu de fechar: tudo volta a funcionar
+    settle()
+    assert control.state is State.PLAYING
+
+
+def test_closing_waits_for_a_slow_player_without_blocking(window, control):
+    control.player.stuck = True
+    control.toggle_play()
+    window.close()
+    window.close()
+    control._closing_since -= 3
+    QTest.qWait(80)
+    assert window.isVisible() and control.hub.running
+    assert "Soltando as teclas" in control.notices[-1][0]
+    control.player.finish()
+    QTest.qWait(120)
+    assert not window.isVisible() and control.hub.calls.count("stop") == 1
+    control.shutdown()
+    assert control.hub.calls.count("stop") == 1
+
+
+def test_shutdown_without_the_window_waits_for_the_player(control):
+    control.toggle_play()
+    control.shutdown()
+    control.shutdown()
+    assert control.player.calls == ["play", "stop", "stop", "wait"]
+    assert control.hub.calls == ["start", "stop"]
+
+
+def test_conflicting_hotkeys_from_disk_are_cleared(app):
+    control = make_controller([profile(1, "A", "f6"), profile(2, "B", "f6"),
+                               profile(3, "C", "ctrl+f10"), profile(4, "D", "f8"), profile(5, "E")])
+    notices = []
+    control.notice.connect(lambda text, error: notices.append((text, error)))
+    control.start()
+    assert [p.hotkey for p in control.profiles] == ["f6", "", "", "", ""]
+    assert notices == [("Atalho em conflito removido de: B, C, D", True)]
+    control.save_pending()
+    assert len(control.store.saved) == 3
+    control.shutdown()
+
+
+@pytest.mark.parametrize("record, play, stop, fixed", [
+    ("f6", "f6", "f10", ("f8", "f9")),
+    ("f6", "f6", "f8", ("f10", "f9")),
+    ("f8", "ctrl+f9", "f9", ("f8", "f10")),
+    ("f1", "f2", "f3", ("f1", "f2")),
+])
+def test_conflicting_general_hotkeys_return_to_default(app, record, play, stop, fixed):
+    control = make_controller([])
+    control.settings = Settings(record_hotkey=record, play_hotkey=play, stop_hotkey=stop)
+    control.start()
+    assert (control.settings.record_hotkey, control.settings.play_hotkey) == fixed
+    control.shutdown()
+
+
+def test_html_in_a_name_is_shown_as_text(window, control):
+    name = "<img src=x><b>oi</b>" + "x" * 40
+    control.rename_profile(name)
+    window.set_expanded(True)
+    QTest.qWait(250)
+    tips = [w.toolTip() for w in window.findChildren(QWidget)]
+    tips += [window.list.item(i).toolTip() for i in range(window.list.count())]
+    named = [text for text in tips if "oi" in text]
+    assert len(named) == 3
+    assert all("<b>" not in text and "&lt;b&gt;" in text for text in named)
+    dialog = ConfirmDialog(window, name, name, "Excluir")
+    labels = [w for w in [*window.findChildren(QLabel), *dialog.findChildren(QLabel)] if w.text()]
+    assert labels and all(w.textFormat() is Qt.TextFormat.PlainText for w in labels)
+
+
+def test_panel_fits_a_short_screen(window, monkeypatch):
+    area = QRect(0, 0, 853, 432)
+    monkeypatch.setattr(window, "_screen_area", lambda: area)
+    window.set_expanded(True)
+    QTest.qWait(250)
+    assert window.height() == 432 and area.contains(window.frameGeometry())
+    window.show_notice("Um erro qualquer", True)
+    settle()
+    assert window.height() <= 432 and area.contains(window.frameGeometry())
+    window.dismiss_notice()
+    monkeypatch.undo()
+    window._settle()
+    settle()
+    assert window.height() == 468
+
+
+def test_import_runs_without_the_hook_and_restores_it(control):
+    running = []
+
+    def import_profile(path):
+        running.append(control.hub.running)
+        return profile(9, "Novo")
+
+    control.store.import_profile = import_profile
+    control.import_profile(Path("x.json"))
+    assert running == [False] and control.hub.running
+    assert control.hub.hotkeys == ["f8", "f9", "f6", "f7"] and control.hub.emergency == "f10"
+    assert control.current.name == "Novo" and control.notices == [("Novo foi importado", False)]
+    control.hub.error = OSError("negado")
+    control.import_profile(Path("x.json"))
+    text, error = control.notices[-1]
+    assert "foi importado" in text and "negado" in text and error
+    control.toggle_record()
+    assert control.state is State.IDLE
+
+
+def test_import_is_refused_while_playing(control):
+    control.toggle_play()
+    control.import_profile(Path("x.json"))
+    assert control.hub.running and "antes de importar" in control.notices[-1][0]
 
 
 def test_formatting():

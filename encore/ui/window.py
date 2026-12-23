@@ -2,21 +2,22 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QStandardPaths, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QRect, QStandardPaths, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QListWidget, QListWidgetItem,
-    QMenu, QPushButton, QStackedWidget, QStyle, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QScrollArea, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
 from encore.ui import style
 from encore.ui.controller import Controller, State, duration, format_hotkey
 from encore.ui.widgets import (
     ConfirmDialog, HotkeyField, IconButton, NameEdit, ProfileDelegate, Segmented, Stepper,
-    Switch, format_time, label, paint_window, restyle,
+    Switch, format_time, label, paint_window, restyle, tip,
 )
 
 WIDTH = 560
+BAR_HEIGHT = 60
 PANEL_HEIGHT = 408
 FILE_FILTER = "Perfil do Encore (*.json)"
 SPEEDS = [("0,5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("5x", 5.0), ("10x", 10.0)]
@@ -28,6 +29,15 @@ def _line(vertical: bool = False) -> QFrame:
     line.setStyleSheet(f"background: {style.LINE};")
     line.setFixedWidth(1) if vertical else line.setFixedHeight(1)
     return line
+
+
+def _scrolling(content: QWidget) -> QScrollArea:
+    """Só rola quando a tela é baixa demais para o painel inteiro."""
+    area = QScrollArea(widgetResizable=True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    area.setWidget(content)
+    return area
 
 
 def _with_hotkey(text: str, combo: str) -> str:
@@ -61,11 +71,12 @@ class Window(QWidget):
         self._clock = QTimer(self, interval=100)
         self._clock.timeout.connect(self._refresh_readout)
         self._hide_notice = QTimer(self, interval=6000, singleShot=True)
-        self._hide_notice.timeout.connect(self.notice_bar.hide)
+        self._hide_notice.timeout.connect(self.dismiss_notice)
 
         controller.changed.connect(self.refresh)
         controller.cycle_changed.connect(self._refresh_readout)
         controller.notice.connect(self.show_notice)
+        controller.ready_to_close.connect(self.close)
         app = QGuiApplication.instance()
         app.screenAdded.connect(self._watch_screen)
         app.screenRemoved.connect(self._screens_changed)
@@ -83,7 +94,7 @@ class Window(QWidget):
     def _build_bar(self) -> QWidget:
         c = self.controller
         bar = QWidget()
-        bar.setFixedSize(WIDTH, 60)
+        bar.setFixedSize(WIDTH, BAR_HEIGHT)
         logo = QLabel()
         logo.setPixmap(style.logo())
         self.record_button = IconButton("record", "Gravar", "transport")
@@ -148,7 +159,7 @@ class Window(QWidget):
         self.notice_text = label()
         self.notice_text.setWordWrap(True)
         dismiss = IconButton("close", "Dispensar aviso")
-        dismiss.clicked.connect(lambda: self.notice_bar.hide())
+        dismiss.clicked.connect(lambda: self.dismiss_notice())
         row = QHBoxLayout()
         row.setContentsMargins(18, 5, 9, 5)
         row.setSpacing(10)
@@ -169,7 +180,7 @@ class Window(QWidget):
         self.panel = QWidget()
         self.panel.setFixedSize(WIDTH, 0)
         self.panel.hide()
-        content = QWidget(self.panel)
+        self.panel_content = content = QWidget(self.panel)
         content.setFixedSize(WIDTH, PANEL_HEIGHT)
 
         self.pages = QStackedWidget()
@@ -312,7 +323,7 @@ class Window(QWidget):
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setWordWrap(True)
         self.detail_stack = QStackedWidget()
-        self.detail_stack.addWidget(detail)
+        self.detail_stack.addWidget(_scrolling(detail))
         self.detail_stack.addWidget(self.empty)
 
         row = QHBoxLayout(page)
@@ -363,7 +374,7 @@ class Window(QWidget):
             row.addWidget(control)
             column.addWidget(holder)
         column.addStretch()
-        return page
+        return _scrolling(page)
 
     def _hotkey_field(self, target: str, name: str) -> HotkeyField:
         field = HotkeyField(name)
@@ -421,9 +432,9 @@ class Window(QWidget):
         name = c.shown_name
         self.selector_name.setText(self.selector_name.fontMetrics().elidedText(
             name or "Nenhum perfil", Qt.TextElideMode.ElideRight, 130))
-        tip = _with_hotkey(name, c.current.hotkey if c.current else "") or "Escolher perfil"
-        self.selector.setToolTip(tip)
-        self.selector.setAccessibleName(f"Perfil: {tip}")
+        full = _with_hotkey(name, c.current.hotkey if c.current else "") or "Escolher perfil"
+        self.selector.setToolTip(tip(full))
+        self.selector.setAccessibleName(f"Perfil: {full}")
 
     def _refresh_readout(self) -> None:
         c = self.controller
@@ -457,7 +468,7 @@ class Window(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, profile.id)
             item.setData(Qt.ItemDataRole.UserRole + 1,
                          format_time(duration(profile)) if profile.events else "vazio")
-            item.setToolTip(_with_hotkey(profile.name, profile.hotkey).replace("<", "&lt;"))
+            item.setToolTip(tip(_with_hotkey(profile.name, profile.hotkey)))
             self.list.addItem(item)
             if profile is c.current:
                 self.list.setCurrentItem(item)
@@ -498,14 +509,20 @@ class Window(QWidget):
                                                 style.RED_TEXT if error else style.SECONDARY))
         self.notice_text.setText(text)
         self.notice_bar.show()
+        self._fit_panel()
         # Erro fica até ser dispensado; aviso comum some sozinho.
         if error:
             self._hide_notice.stop()
         else:
             self._hide_notice.start()
 
+    def dismiss_notice(self) -> None:
+        self.notice_bar.hide()
+        self._fit_panel()
+
     def ask(self, title: str, text: str, action: str) -> bool:
         dialog = ConfirmDialog(self, title, text, action)
+        self.controller.emergency.connect(dialog.reject)
         accepted = dialog.exec() == ConfirmDialog.DialogCode.Accepted
         dialog.deleteLater()
         return accepted
@@ -606,26 +623,45 @@ class Window(QWidget):
         # Zero quando o usuário desligou as animações no sistema.
         allowed = self.style().styleHint(QStyle.StyleHint.SH_Widget_Animation_Duration)
         self._animation.stop()
+        self._fit_panel()
         self._animation.setDuration(min(160, allowed))
         self._animation.setStartValue(self.panel.height())
-        self._animation.setEndValue(PANEL_HEIGHT if expanded else 0)
+        self._animation.setEndValue(self.panel_content.height() if expanded else 0)
         self._animation.start()
 
     def _expansion_done(self) -> None:
-        self.panel.setFixedHeight(PANEL_HEIGHT if self.expanded else 0)
+        self.panel.setFixedHeight(self.panel_content.height() if self.expanded else 0)
         self.panel.setVisible(self.expanded)
+
+    def _fit_panel(self) -> None:
+        """O painel encolhe para a janela caber na tela; o conteúdo dele rola."""
+        used = BAR_HEIGHT
+        if not self.notice_bar.isHidden():
+            used += self.notice_bar.sizeHint().height()
+        height = min(PANEL_HEIGHT, self._screen_area().height() - used)
+        self.panel_content.setFixedHeight(height)
+        if self.expanded and self._animation.state() != QVariantAnimation.State.Running:
+            self.panel.setFixedHeight(height)
 
     def _watch_screen(self, screen) -> None:
         screen.availableGeometryChanged.connect(self._screens_changed)
 
     def _screens_changed(self) -> None:
-        QTimer.singleShot(0, self.keep_visible)
+        QTimer.singleShot(0, self._settle)
+
+    def _settle(self) -> None:
+        self._fit_panel()
+        self.keep_visible()
+
+    def _screen_area(self) -> QRect:
+        center = self.frameGeometry().center()
+        screen = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
+        return screen.availableGeometry()
 
     def keep_visible(self) -> None:
         """Traz a janela inteira para dentro do monitor onde ela está."""
         frame = self.frameGeometry()
-        screen = QGuiApplication.screenAt(frame.center()) or QGuiApplication.primaryScreen()
-        area = screen.availableGeometry()
+        area = self._screen_area()
         self.move(max(area.left(), min(frame.x(), area.right() + 1 - frame.width())),
                   max(area.top(), min(frame.y(), area.bottom() + 1 - frame.height())))
 
@@ -648,7 +684,7 @@ class Window(QWidget):
     def mouseReleaseEvent(self, event) -> None:
         if self._drag_from is not None:
             self._drag_from = None
-            self.keep_visible()
+            self._settle()
 
     def _close_clicked(self, button: IconButton) -> None:
         if self.controller.state is State.RECORDING:
@@ -657,12 +693,4 @@ class Window(QWidget):
         self.close()
 
     def closeEvent(self, event) -> None:
-        self.controller.stop_all()
-        if not self.controller.save_pending() and not self.ask(
-                "Fechar sem salvar?",
-                "A última mudança não pôde ser salva em disco e será perdida.",
-                "Fechar mesmo assim"):
-            event.ignore()
-            return
-        self.controller.shutdown()
-        event.accept()
+        event.setAccepted(self.controller.close())

@@ -52,13 +52,30 @@ def test_delete_rejects_path_traversal(tmp_path):
 def test_settings_round_trip_and_fallback(tmp_path):
     store = Store(tmp_path)
     assert store.load_settings() == Settings()
+    backup = tmp_path / "settings.json.bak"
+    assert not backup.exists()
     saved = Settings(countdown=0, always_on_top=False)
     store.save_settings(saved)
     assert store.load_settings() == saved
     path = tmp_path / "settings.json"
-    for content in (b"\xff", b"{}", b"{"):
+    for content in (b"\xff", b'{"countdown": -1}', b"{"):
         path.write_bytes(content)
         assert store.load_settings() == Settings()
+        assert backup.read_bytes() == content
+
+
+def test_settings_fallback_when_backup_write_fails(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    (tmp_path / "settings.json").write_bytes(b"{")
+    original_write_bytes = Path.write_bytes
+
+    def reject_backup(path, data):
+        if path.name == "settings.json.bak":
+            raise OSError("Falha simulada")
+        return original_write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", reject_backup)
+    assert store.load_settings() == Settings()
 
 
 def test_failed_atomic_replace_preserves_previous_version(tmp_path, monkeypatch):
@@ -147,3 +164,43 @@ def test_giant_integer_on_import_and_listing(tmp_path, digits, message):
         store.import_profile(path)
     assert store.list_profiles() == []
     assert store.broken == [path]
+
+
+def test_profile_batches_json_and_syncs_before_replace(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    profile = Profile("Perfil", uuid4().hex, events=[Event(i, "move") for i in range(5)])
+    blocks, calls = [], []
+    dumps, fsync, replace = json.dumps, os.fsync, os.replace
+
+    def track_dumps(value, **kwargs):
+        if isinstance(value, list):
+            blocks.append(len(value))
+        return dumps(value, **kwargs)
+
+    def track_fsync(fd):
+        assert b'"events"' in Path(next(store.profiles.glob("*.tmp"))).read_bytes()
+        calls.append("fsync")
+        fsync(fd)
+
+    def track_replace(source, dest):
+        calls.append("replace")
+        replace(source, dest)
+
+    monkeypatch.setattr("encore.store._EVENTS_PER_BLOCK", 2)
+    monkeypatch.setattr(json, "dumps", track_dumps)
+    monkeypatch.setattr(os, "fsync", track_fsync)
+    monkeypatch.setattr(os, "replace", track_replace)
+    store.save_profile(profile)
+    assert blocks == [2, 2, 1]
+    assert calls == ["fsync", "replace"]
+    assert store.list_profiles() == [profile]
+
+
+def test_import_checks_structure_before_json_loads(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    path = tmp_path / "arquivo.json"
+    monkeypatch.setattr(json, "loads", lambda *args: pytest.fail("JSON analisado antes da contagem"))
+    for content in (b"{" * 1_000_011, b"[" * 101):
+        path.write_bytes(content)
+        with pytest.raises(ValueError, match="Estrutura do perfil excede o limite"):
+            store.import_profile(path)

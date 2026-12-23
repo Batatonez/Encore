@@ -165,6 +165,7 @@ QLineEdit:focus, QLineEdit#profileName:focus {{
     background: {RAISED}; border: 1px solid {ACCENT}; border-radius: 8px; padding: 0 8px;
 }}
 
+QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QListWidget {{ background: transparent; border: none; outline: none; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}
 QScrollBar::handle:vertical {{ background: {BORDER}; border-radius: 3px; min-height: 24px; margin: 0 1px; }}
