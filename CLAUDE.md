@@ -41,8 +41,8 @@ O orquestrador NÃO escreve nem edita código do projeto. Até tarefa de uma lin
 | Modelo | Ponto forte |
 |---|---|
 | `gpt-6-luna` | O mais eficiente. Tarefas focadas e repetitivas (extrair, transformar, código pontual) |
-| `gpt-6.1-sol` | Quase o nível do Astra, custando menos. Trabalho de código longo e complexo |
-| `gpt-6-astra` | O mais capaz da OpenAI. Só para o trabalho mais difícil |
+| `gpt-6.2-sol` | Quase o nível do Astra, custando menos. Trabalho de código longo e complexo |
+| `gpt-6.3-astra` | O mais capaz da OpenAI. Só para o trabalho mais difícil |
 
 Os modelos OpenAI disponíveis dependem do plano da conta. Confira no Passo 0 e anote em `docs/DELEGATION_LOG.md`.
 
@@ -51,9 +51,9 @@ Os modelos OpenAI disponíveis dependem do plano da conta. Confira no Passo 0 e 
 | Nível | Exemplos | Claude | Codex |
 |---|---|---|---|
 | **1. Mecânico** | Formatar, renomear, docs, rodar testes e resumir o log | `worker-haiku` | `gpt-6-luna` |
-| **2. Escopo claro** | Uma rota da API, uma tela, uma função com testes | `worker-sonnet` | `gpt-6-luna` ou `gpt-6.1-sol` |
-| **3. Difícil** | Autenticação, upload, código multiplataforma, bug sem causa clara, desenho de arquitetura | `worker-opus` | `gpt-6.1-sol` |
-| **4. Crítico** | Revisão de segurança antes de expor à internet, decisão que muda a arquitetura toda | `worker-opus` + segunda opinião | `gpt-6-astra` |
+| **2. Escopo claro** | Uma rota da API, uma tela, uma função com testes | `worker-sonnet` | `gpt-6-luna` ou `gpt-6.2-sol` |
+| **3. Difícil** | Autenticação, upload, código multiplataforma, bug sem causa clara, desenho de arquitetura | `worker-opus` | `gpt-6.2-sol` |
+| **4. Crítico** | Revisão de segurança antes de expor à internet, decisão que muda a arquitetura toda | `worker-opus` + segunda opinião | `gpt-6.3-astra` |
 
 - Comece pelo nível mais baixo que resolve **com segurança**. Não suba de modelo ou nível sem necessidade.
 - Worker falhou duas vezes no mesmo nível: suba um nível e anote no log.
@@ -95,12 +95,12 @@ Todo brief de implementação manda usar a skill `search-first` (procurar o que 
 
 Bash (Linux, macOS, Git Bash):
 ```bash
-codex exec -m gpt-6.1-sol --sandbox workspace-write -o "$PWD/.orchestrator/results/NNN-slug.md" - < .orchestrator/briefs/NNN-slug.md
+codex exec -m gpt-6.2-sol --sandbox workspace-write -o "$PWD/.orchestrator/results/NNN-slug.md" - < .orchestrator/briefs/NNN-slug.md
 ```
 
 PowerShell (Windows):
 ```powershell
-Get-Content -Raw .orchestrator/briefs/NNN-slug.md | codex exec -m gpt-6.1-sol --sandbox workspace-write -o "$PWD/.orchestrator/results/NNN-slug.md" -
+Get-Content -Raw .orchestrator/briefs/NNN-slug.md | codex exec -m gpt-6.2-sol --sandbox workspace-write -o "$PWD/.orchestrator/results/NNN-slug.md" -
 ```
 
 - `-` faz o Codex ler o brief do stdin, sem problema de aspas.

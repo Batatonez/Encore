@@ -55,8 +55,8 @@ Se não der para rodar o instalador, faça o mesmo à mão, copiando de `SETUP/t
 2. `codex --version`. Se faltar: `npm i -g @openai/codex`. Se não estiver logado (`codex login status`): local, `codex login`; na nuvem, `codex login --device-auth` e passe o link e o código para o usuário aprovar. Na nuvem, a rede precisa liberar `auth.openai.com`, `api.openai.com` e `chatgpt.com`. Nunca pule o Codex em silêncio: se não der, avise e siga só com workers Claude.
 3. Teste os modelos OpenAI, um por vez:
    - `codex exec --ephemeral -m gpt-6-luna "Responda apenas: OK"`
-   - `codex exec --ephemeral -m gpt-6.1-sol "Responda apenas: OK"`
-   - `codex exec --ephemeral -m gpt-6-astra "Responda apenas: OK"`
+   - `codex exec --ephemeral -m gpt-6.2-sol "Responda apenas: OK"`
+   - `codex exec --ephemeral -m gpt-6.3-astra "Responda apenas: OK"`
 
    Anote quais funcionam na seção "Ambiente" do `docs/DELEGATION_LOG.md`.
 4. Peça ao usuário para abrir `/model` e confirmar que o Fable não aparece.

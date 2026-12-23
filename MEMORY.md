@@ -10,6 +10,7 @@ Entradas curtas e datadas (AAAA-MM-DD), a mais recente no fim. Atualize quando u
 - 2026-12-23: o nome do projeto é Encore.
 - 2026-12-23: o agente que conversa com o usuário é sempre orquestrador e nunca mexe no código, em momento nenhum. Delega conforme a complexidade da tarefa.
 - 2026-12-23: usar vários workers, Claude e OpenAI (pelo Codex). Fable proibido.
+- 2026-12-23: modelos OpenAI do roteamento trocados para `gpt-6.2-sol` e `gpt-6.3-astra`, aqui e no claude-setup; `gpt-6-luna` continua.
 
 ## Histórico
 

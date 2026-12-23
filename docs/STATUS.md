@@ -15,6 +15,5 @@ Memória entre sessões. Uma sessão nova lê este arquivo e o `MEMORY.md` antes
 
 ## Pendências
 
-- Decidir se troca `gpt-6.1-sol` por `gpt-6.2-sol` e `gpt-6-astra` por `gpt-6.3-astra` no roteamento (os cinco funcionam na conta).
 - Não usar `story.mjs` e `snapshot.mjs` da skill `unslop` até corrigir as falhas médias da revisão de segurança (path traversal, DNS rebinding, XSS na cópia salva). A correção é no claude-setup.
 - O gravador só pode ser testado de verdade no Windows; o ambiente na nuvem é Linux.

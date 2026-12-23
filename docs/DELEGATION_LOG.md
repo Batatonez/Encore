@@ -18,3 +18,4 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 
 | Data | Tarefa | Nível | Modelo | Resultado |
 |---|---|---|---|---|
+| 2026-12-23 | Trocar modelos OpenAI no Encore e no claude-setup (2 workers em paralelo) | 1 | `gpt-6-luna` | ok |
