@@ -1,0 +1,17 @@
+# MEMORY.md
+
+Memória da conversa: o que o usuário pediu e decidiu, as preferências dele e o porquê das escolhas.
+Entradas curtas e datadas (AAAA-MM-DD), a mais recente no fim. Atualize quando um worker terminar uma tarefa, quando terminar uma tarefa e antes de começar uma tarefa grande; commit e push logo depois.
+
+## Preferências do usuário
+
+## Decisões
+
+- 2026-12-23: o nome do projeto é Encore.
+- 2026-12-23: o agente que conversa com o usuário é sempre orquestrador e nunca mexe no código, em momento nenhum. Delega conforme a complexidade da tarefa.
+- 2026-12-23: usar vários workers, Claude e OpenAI (pelo Codex). Fable proibido.
+
+## Histórico
+
+- 2026-12-23: pedido inicial: app igual ao TinyTask, mais bonito, com configurações mais fáceis e perfis (salvar um macro com nome e voltar a ele quando quiser).
+- 2026-12-23: claude-setup instalado.

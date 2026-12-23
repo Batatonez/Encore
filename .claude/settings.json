@@ -1,0 +1,73 @@
+{
+  "model": "opus",
+  "availableModels": [
+    "opus",
+    "sonnet",
+    "haiku"
+  ],
+  "modelSettings": {
+    "claude-opus-5-5": { "autoCompactWindow": 400000 },
+    "claude-opus-5-6": { "autoCompactWindow": 400000 },
+    "claude-sonnet-5-5": { "autoCompactWindow": 400000 },
+    "claude-sonnet-5-6": { "autoCompactWindow": 400000 }
+  },
+  "extraKnownMarketplaces": {
+    "hyperframes": {
+      "source": {
+        "source": "github",
+        "repo": "heygen-com/hyperframes",
+        "ref": "32f562bbd00de00b0aa68acd5621fd00a7b4e0de"
+      }
+    },
+    "claude-plugins-official": {
+      "source": {
+        "source": "github",
+        "repo": "anthropics/claude-plugins-official"
+      }
+    },
+    "rea": {
+      "source": {
+        "source": "github",
+        "repo": "morluto/rea",
+        "ref": "a6f98e733eb0efd9b62b740fb9d847c098925e99"
+      }
+    },
+    "brag": {
+      "source": {
+        "source": "github",
+        "repo": "latent-spaces/brag",
+        "ref": "669ab9286aa28b6c3ee30e75f181ee74319d012a"
+      }
+    },
+    "liquid-glass-skills": {
+      "source": {
+        "source": "github",
+        "repo": "haider-nawaz/liquid-glass-skill",
+        "ref": "2c1b2789c30dc2c9208f3b9a3811d42480714577"
+      }
+    },
+    "claude-video": {
+      "source": {
+        "source": "github",
+        "repo": "bradautomates/claude-video",
+        "ref": "03ceb42f7fa2c4439aca01752118044baabffb8f"
+      }
+    },
+    "lgpd-skills": {
+      "source": {
+        "source": "github",
+        "repo": "goul4rt/lgpd-skills",
+        "ref": "b69d2b0f0c373b520944676803776ea35c31902f"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "hyperframes@hyperframes": true,
+    "security-guidance@claude-plugins-official": true,
+    "rea@rea": true,
+    "brag@brag": true,
+    "liquid-glass@liquid-glass-skills": true,
+    "watch@claude-video": true,
+    "lgpd-skills@lgpd-skills": true
+  }
+}
