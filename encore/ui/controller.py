@@ -439,6 +439,8 @@ class Controller(QObject):
             self.player.stop()
         elif self.state is not State.IDLE:
             self.notice.emit("Pare a gravação antes de repetir", False)
+        elif not self._hub_ok:
+            self.notice.emit("Sem acesso ao mouse e ao teclado. Feche e abra o Encore", True)
         elif self.current is None or not self.current.events:
             self.notice.emit("Este perfil ainda não tem macro. Grave um primeiro"
                              if self.current else "Grave um macro primeiro", False)

@@ -306,6 +306,17 @@ def test_play_without_macro(control):
     assert "ainda não tem macro" in control.notices[-1][0]
 
 
+def test_play_without_hub_is_refused_but_stopping_is_allowed(control):
+    control._hub_ok = False
+    control.toggle_play()
+    assert control.state is State.IDLE and control.player.playing is None
+    assert control.notices[-1] == ("Sem acesso ao mouse e ao teclado. Feche e abra o Encore", True)
+
+    control.state = State.PLAYING
+    control.toggle_play()
+    assert control.player.calls[-1] == "stop"
+
+
 def test_play_is_refused_while_recording(control):
     record(control)
     control.hub.press("f9")
