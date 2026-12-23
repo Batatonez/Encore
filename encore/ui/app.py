@@ -27,7 +27,7 @@ def prepare(app: QApplication) -> None:
 
 
 def main() -> None:
-    from encore.inputs import InputHub, Output
+    from encore.inputs import InputHub, Output, modifiers_released
     from encore.player import Player
     from encore.recorder import Recorder
     from encore.store import Store
@@ -36,7 +36,8 @@ def main() -> None:
     prepare(app)
     controller = Controller(
         Store(), Recorder(), InputHub,
-        lambda on_progress, on_finish: Player(Output(), on_progress, on_finish))
+        lambda on_progress, on_finish: Player(
+            Output(), on_progress, on_finish, ready=modifiers_released))
     window = Window(controller)
     window.show()
     controller.start()

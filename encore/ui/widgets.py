@@ -1,5 +1,7 @@
 """Peças da interface."""
 
+from html import escape
+
 from PySide6.QtCore import QElapsedTimer, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
@@ -25,6 +27,11 @@ def restyle(widget, name: str, value) -> None:
         widget.setProperty(name, value)
         widget.style().unpolish(widget)
         widget.style().polish(widget)
+
+
+def tip(text: str) -> str:
+    """Dica como texto puro: sem isto, o Qt interpreta HTML no nome de um perfil importado."""
+    return f"<qt>{escape(text)}</qt>" if text else ""
 
 
 def label(text: str = "", role: str = "", size: int = 13) -> QLabel:
@@ -54,7 +61,7 @@ class IconButton(QPushButton):
             self.setIcon(style.icon(name, color))
 
     def set_tip(self, text: str) -> None:
-        self.setToolTip(text)
+        self.setToolTip(tip(text))
         self.setAccessibleName(text)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -186,7 +193,7 @@ class HotkeyField(QPushButton):
         self._capturing = capturing
         shown = "Pressione as teclas" if capturing else text or "Definir atalho"
         self.setText(shown)
-        self.setToolTip("Esc cancela" if capturing else "Clique para trocar")
+        self.setToolTip(tip("Esc cancela" if capturing else "Clique para trocar"))
         self.setAccessibleName(f"{self._name}: {shown}")
         restyle(self, "kind", "capture" if capturing else "")
 
@@ -225,7 +232,7 @@ class NameEdit(QLineEdit):
             text = self.fontMetrics().elidedText(
                 text, Qt.TextElideMode.ElideRight, self.width() - 6)
         self.setText(text)
-        self.setToolTip("" if text == self._name else self._name)
+        self.setToolTip(tip("" if text == self._name else self._name))
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
