@@ -16,3 +16,4 @@ Entradas curtas e datadas (AAAA-MM-DD), a mais recente no fim. Atualize quando u
 
 - 2026-12-23: pedido inicial: app igual ao TinyTask, mais bonito, com configurações mais fáceis e perfis (salvar um macro com nome e voltar a ele quando quiser).
 - 2026-12-23: claude-setup instalado.
+- 2026-12-23: usuário aprovou começar a v1 em Python + PySide6 para Windows com a lista proposta.

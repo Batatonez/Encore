@@ -4,14 +4,16 @@ Memória entre sessões. Uma sessão nova lê este arquivo e o `MEMORY.md` antes
 
 ## Pronto
 
-- claude-setup instalado (regras, workers, skills e memória). Nenhum código ainda.
+- claude-setup instalado (regras, workers, skills e memória). 
 
 ## Em andamento
+
+- v1 aprovada pelo usuário (Python + PySide6), na branch `v1`. Motor, captura, build e testes no Windows prontos. Interface em andamento.
 <!-- Trabalho sem commit ou worker que não terminou: o que falta e o que precisa ser refeito. -->
 
 ## Próximo passo
 
-- Confirmar com o usuário o escopo e a stack da v1. Proposta, ainda sem ok: Python + PySide6; gravar e repetir, perfis com atalho próprio, velocidade e repetição, tecla de emergência, contagem antes de gravar, exportar/importar.
+- Integrar a interface (branch `task/005`) na `v1`, revisar com a outra família, gerar o exe e pedir ao usuário para testar.
 
 ## Pendências
 
