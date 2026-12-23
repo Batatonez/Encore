@@ -8,6 +8,11 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 
 | Data | Modelo | Funciona? |
 |---|---|---|
+| 2026-12-23 | `gpt-6-luna` | sim |
+| 2026-12-23 | `gpt-6.1-sol` | sim |
+| 2026-12-23 | `gpt-6-astra` | sim |
+| 2026-12-23 | `gpt-6.2-sol` | sim |
+| 2026-12-23 | `gpt-6.3-astra` | sim |
 
 ## Tarefas
 
