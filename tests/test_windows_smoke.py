@@ -122,7 +122,9 @@ def test_output_sends_raw_motion_after_each_button_transition(mouse_window):
     observed = []
 
     def pump():
+        received_message = False
         for message in _mouse_window_messages(window):
+            received_message = True
             if message.message == 0x00FF:  # WM_INPUT
                 packet = RawMouse()
                 size = wintypes.UINT(ctypes.sizeof(packet))
@@ -131,10 +133,18 @@ def test_output_sends_raw_motion_after_each_button_transition(mouse_window):
                     ctypes.byref(size), ctypes.sizeof(RawHeader),
                 )
                 if read == ctypes.sizeof(packet) and packet.header.type == 0 and not packet.header.device:
-                    observed.append((packet.buttons & 0xffff, packet.flags, packet.dx, packet.dy))
+                    observed.append((time.perf_counter(), packet.buttons & 0xffff,
+                                     packet.flags, packet.dx, packet.dy))
+        return received_message
 
     def send_and_check(event, matches):
-        pump()
+        quiet_since = time.perf_counter()
+        while True:
+            if pump():
+                quiet_since = time.perf_counter()
+            if time.perf_counter() - quiet_since >= 0.02:
+                break
+            time.sleep(0.001)
         observed.clear()
         start = time.perf_counter()
         output.send(event)
@@ -149,7 +159,7 @@ def test_output_sends_raw_motion_after_each_button_transition(mouse_window):
 
     def after_button(button):
         transition_seen = False
-        for buttons, flags, dx, dy in observed:
+        for _, buttons, flags, dx, dy in observed:
             if transition_seen and not buttons and not flags & 1 and (dx, dy) in ((1, 0), (-1, 0)):
                 return True
             transition_seen |= bool(buttons & button)
@@ -166,7 +176,7 @@ def test_output_sends_raw_motion_after_each_button_transition(mouse_window):
         )
         assert registered
         send_and_check(Event(0, "move", x=x, y=y),
-                       lambda: any(not buttons and flags & 1 for buttons, flags, _, _ in observed))
+                       lambda: any(not buttons and flags & 1 for _, buttons, flags, _, _ in observed))
         assert user32.WindowFromPoint(wintypes.POINT(x, y)) == window
         down = True
         send_and_check(Event(0, "button", x=x, y=y, button="left", pressed=True),

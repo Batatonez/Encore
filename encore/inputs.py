@@ -385,7 +385,9 @@ class Output:
                 _send_mouse(*_MOUSE_NUDGE)
                 _ensure_cursor_pixel(position)
             released, pressed, data = mouse.Button[event.button].value
-            _send_mouse((pressed if event.pressed else released, 0, 0, data), *_MOUSE_NUDGE)
+            _send_mouse((pressed if event.pressed else released, 0, 0, data))
+            sleep(0.005)
+            _send_mouse(*_MOUSE_NUDGE)
             _ensure_cursor_pixel(position)
         elif event.kind == "scroll":
             self._mouse.scroll(event.dx, event.dy)
