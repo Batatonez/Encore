@@ -43,6 +43,8 @@ _ICONS = {
     "back": '<path d="M12 5.500L7.5 10l4.5 4.500"/>',
     "undo": '<path d="M7.5 4.500L4 8l3.5 3.500M4 8h7.500a4 4 0 0 1 0 8H8"/>',
     "list": '<path d="M8 5.500h8M8 10h8M8 14.500h8M4 5.500h.8M4 10h.8M4 14.500h.8"/>',
+    "zoom_in": '<circle cx="9" cy="9" r="5.5"/><path d="M13 13l3.5 3.500M6.5 9h5M9 6.500v5"/>',
+    "zoom_out": '<circle cx="9" cy="9" r="5.5"/><path d="M13 13l3.5 3.500M6.5 9h5"/>',
     "clock": '<circle cx="10" cy="10" r="6.5"/><path d="M10 6.500V10l2.5 1.500"/>',
     "key": '<rect x="3.5" y="3.5" width="13" height="13" rx="3"/><path d="M7.5 13h5"/>',
     "move": '<path d="M5 3.500l10.5 4.800-4.500 1.700-1.700 4.500z"/>',
