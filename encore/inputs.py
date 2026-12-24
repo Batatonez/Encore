@@ -67,6 +67,13 @@ if _WINDOWS:
     _raw32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
     _raw32.MonitorFromPoint.restype = wintypes.HMONITOR
 
+    class _PowerThrottling(Structure):
+        _fields_ = [("version", wintypes.ULONG), ("control", wintypes.ULONG), ("state", wintypes.ULONG)]
+
+    _kernel32 = WinDLL("kernel32")
+    _kernel32.SetProcessInformation.argtypes = (wintypes.HANDLE, c_int, c_void_p, wintypes.DWORD)
+    _kernel32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+
 _BUTTONS = {"left", "right", "middle", "x1", "x2"}
 
 _WIN_SPECIAL = {
@@ -89,6 +96,20 @@ _WIN_SPECIAL = {
 _WIN_VKS = {name: vk for vk, name in _WIN_SPECIAL.items()}
 _WIN_VKS.update(cmd=VK.LWIN, alt_r=VK.RMENU)
 _WIN_MODIFIER_VKS = {vk for name, vk in _WIN_VKS.items() if name in MODIFIER_KEYS}
+
+
+def prioritize(active):
+    """Enquanto grava ou repete, passa na frente dos programas comuns e sai do modo de economia.
+
+    Vale para o processo todo: a repetição também depende dos hooks e de quem estiver com o GIL.
+    """
+    if not _WINDOWS:
+        return
+    process = -1  # o próprio processo
+    # ProcessPowerThrottling, EXECUTION_SPEED: desligado, ou a critério do Windows.
+    throttling = _PowerThrottling(1, int(active), 0)
+    _kernel32.SetProcessInformation(process, 4, byref(throttling), sizeof(throttling))
+    _kernel32.SetPriorityClass(process, 0x8000 if active else 0x20)  # ABOVE_NORMAL ou NORMAL
 
 
 def _windows_key_is_down(vk):
@@ -343,6 +364,7 @@ class InputHub:
             return
         self._last_move = None
         self._injected_move = False
+        prioritize(True)
         raw = _RawMouse(self._on_raw)
         if raw.start():
             self._raw = raw
@@ -351,6 +373,7 @@ class InputHub:
         raw, self._raw = self._raw, None
         if raw is not None:
             raw.stop()
+        prioritize(False)
 
     def stop(self):
         self.stop_motion()
