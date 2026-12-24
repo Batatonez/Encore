@@ -4,18 +4,22 @@ from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QFont, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
-BG = "#1a1a19"
-RAISED = "#272725"
-HOVER = "#32322f"
-LINE = "#343431"
-BORDER = "#454541"
-TEXT = "#f0eeea"
-SECONDARY = "#b3b1ab"
-MUTED = "#94928c"
-DISABLED = "#62615d"
-ACCENT = "#efb54a"
+# Preto, cinza neutro e branco. Vermelho só para gravar e para confirmar o que apaga.
+BG = "#0a0a0a"
+RAISED = "#171717"
+HOVER = "#242424"
+LINE = "#292929"
+BORDER = "#404040"
+TEXT = "#f5f5f5"
+SECONDARY = "#b8b8b8"
+MUTED = "#949494"
+DISABLED = "#6b6b6b"
+ACCENT = "#ffffff"
+ACCENT_HOVER = "#d6d6d6"
 RED = "#e5484d"
-RED_TEXT = "#ff8589"
+RED_TEXT = "#ff6b70"
+RED_FILL = "#c93a40"
+RED_FILL_HOVER = "#b03036"
 
 # Grade de 20 px, traço de 1,5. "C" é trocado pela cor na hora de desenhar.
 _ICONS = {
@@ -34,7 +38,8 @@ _ICONS = {
     "trash": '<path d="M4 6h12M8 6V4h4v2M5.5 6l.7 10h7.600l.7-10M8.5 9v4M11.5 9v4"/>',
     "import": '<path d="M10 3.500v8.500M6.5 8.500L10 12l3.5-3.500M4 12.500V16h12v-3.5"/>',
     "export": '<path d="M10 12V3.500M6.5 7L10 3.5 13.5 7M4 12.500V16h12v-3.5"/>',
-    "alert": '<circle cx="10" cy="10" r="6.5"/><path d="M10 6.500v4.200M10 13.200v.3"/>',
+    "alert": '<circle cx="10" cy="10" r="7" fill="C"/>'
+             f'<path stroke="{BG}" d="M10 6.500v4.200M10 13.200v.3"/>',
     "info": '<circle cx="10" cy="10" r="6.5"/><path d="M10 9.300v4.200M10 6.500v.3"/>',
 }
 
@@ -68,7 +73,7 @@ def logo(size: int = 24) -> QPixmap:
     """O ritornelo da partitura: "repita daqui"."""
     return _draw(
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-        f'<circle cx="5" cy="9" r="2" fill="{ACCENT}"/><circle cx="5" cy="15" r="2" fill="{ACCENT}"/>'
+        f'<circle cx="5" cy="9" r="2" fill="{TEXT}"/><circle cx="5" cy="15" r="2" fill="{TEXT}"/>'
         f'<rect x="10" y="4" width="1.5" height="16" fill="{TEXT}"/>'
         f'<rect x="14.5" y="4" width="4.5" height="16" fill="{TEXT}"/></svg>', size)
 
@@ -96,22 +101,20 @@ QPushButton {{
     background: {RAISED}; border: 1px solid {LINE}; border-radius: 8px;
     padding: 0 12px; min-height: 30px; max-height: 30px;
 }}
-QPushButton:hover {{ background: {HOVER}; }}
+QPushButton:hover {{ background: {HOVER}; border-color: {BORDER}; }}
 QPushButton:pressed {{ background: {LINE}; }}
 QPushButton:focus {{ border: 1px solid {ACCENT}; }}
 QPushButton:disabled {{ background: transparent; }}
-QPushButton[kind="primary"] {{ background: {TEXT}; color: {BG}; border-color: {TEXT}; }}
-QPushButton[kind="primary"]:hover {{ background: #ffffff; }}
-QPushButton[kind="danger"] {{ background: #c93a40; color: #ffffff; border-color: #c93a40; }}
-QPushButton[kind="danger"]:hover {{ background: #b83238; }}
-QPushButton[kind="primary"]:focus, QPushButton[kind="danger"]:focus {{ border: 2px solid {ACCENT}; }}
-QPushButton[kind="capture"] {{ background: {BG}; border: 1px solid {ACCENT}; color: {ACCENT}; }}
+QPushButton[kind="danger"] {{ background: {RED_FILL}; color: {ACCENT}; border-color: {RED_FILL}; }}
+QPushButton[kind="danger"]:hover {{ background: {RED_FILL_HOVER}; border-color: {RED_FILL_HOVER}; }}
+QPushButton[kind="danger"]:focus {{ border: 2px solid {ACCENT}; }}
+QPushButton[kind="capture"] {{ background: {ACCENT}; border-color: {ACCENT}; color: {BG}; }}
 
 QPushButton[kind="icon"] {{
     background: transparent; border-color: transparent; padding: 0;
     min-width: 30px; max-width: 30px;
 }}
-QPushButton[kind="icon"]:hover {{ background: {HOVER}; }}
+QPushButton[kind="icon"]:hover {{ background: {HOVER}; border-color: transparent; }}
 QPushButton[kind="icon"]:focus {{ border-color: {ACCENT}; }}
 
 QPushButton[kind="selector"] {{ border-radius: 10px; min-height: 38px; max-height: 38px; }}
@@ -121,15 +124,17 @@ QPushButton[kind="transport"] {{
     min-width: 38px; max-width: 38px; min-height: 38px; max-height: 38px;
 }}
 QPushButton[kind="transport"][live="record"] {{ background: {RED}; border-color: {RED}; }}
+QPushButton[kind="transport"][live="record"]:hover {{ background: {RED_FILL}; border-color: {RED_FILL}; }}
+QPushButton[kind="transport"][live="record"]:focus {{ border: 2px solid {ACCENT}; }}
 QPushButton[kind="transport"][live="play"] {{ background: {ACCENT}; border-color: {ACCENT}; }}
-QPushButton[kind="transport"][live="record"]:focus,
-QPushButton[kind="transport"][live="play"]:focus {{ border: 2px solid {TEXT}; }}
+QPushButton[kind="transport"][live="play"]:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
+QPushButton[kind="transport"][live="play"]:focus {{ border: 2px solid {MUTED}; }}
 
 QPushButton[kind="tab"] {{
     background: transparent; border: 1px solid transparent; color: {MUTED}; padding: 0 10px;
 }}
-QPushButton[kind="tab"]:hover {{ color: {TEXT}; }}
-QPushButton[kind="tab"]:checked {{ color: {TEXT}; background: {RAISED}; }}
+QPushButton[kind="tab"]:hover {{ color: {TEXT}; border-color: transparent; }}
+QPushButton[kind="tab"]:checked {{ color: {TEXT}; background: {HOVER}; }}
 QPushButton[kind="tab"]:focus {{ border-color: {ACCENT}; }}
 
 QFrame#segmented, QFrame#stepper {{
@@ -139,9 +144,11 @@ QFrame#segmented QPushButton {{
     background: transparent; border: 1px solid transparent; border-radius: 6px;
     color: {SECONDARY}; padding: 0 4px; min-height: 24px; max-height: 24px;
 }}
-QFrame#segmented QPushButton:hover {{ color: {TEXT}; }}
-QFrame#segmented QPushButton:checked {{ background: #454541; color: {TEXT}; }}
+QFrame#segmented QPushButton:hover {{ color: {TEXT}; background: {HOVER}; }}
+QFrame#segmented QPushButton:checked {{ background: {ACCENT}; color: {BG}; }}
+QFrame#segmented QPushButton:checked:hover {{ background: {ACCENT_HOVER}; }}
 QFrame#segmented QPushButton:focus {{ border-color: {ACCENT}; }}
+QFrame#segmented QPushButton:checked:focus {{ border: 2px solid {MUTED}; }}
 QFrame#segmented QPushButton:disabled {{ color: {DISABLED}; }}
 QFrame#segmented QPushButton:checked:disabled {{ background: {LINE}; }}
 QFrame#stepper[focused="true"] {{ border-color: {ACCENT}; }}
@@ -149,7 +156,7 @@ QFrame#stepper QPushButton {{
     background: transparent; border: none; border-radius: 6px; padding: 0;
     min-width: 24px; max-width: 24px; min-height: 24px; max-height: 24px;
 }}
-QFrame#stepper QPushButton:hover {{ background: #454541; }}
+QFrame#stepper QPushButton:hover {{ background: {LINE}; }}
 QAbstractSpinBox {{
     background: transparent; border: none; padding: 0;
     selection-background-color: {ACCENT}; selection-color: {BG};
@@ -174,9 +181,9 @@ QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::su
 }}
 
 QMenu {{ background: {RAISED}; border: 1px solid {BORDER}; border-radius: 8px; padding: 4px; menu-scrollable: 1; }}
-QMenu::item {{ padding: 6px 12px; border-radius: 5px; }}
-QMenu::item:selected {{ background: #454541; }}
-QMenu::item:checked {{ color: {ACCENT}; }}
+QMenu::item {{ color: {SECONDARY}; padding: 6px 12px; border-radius: 5px; }}
+QMenu::item:checked {{ color: {ACCENT}; background: {HOVER}; }}
+QMenu::item:selected {{ color: {ACCENT}; background: {BORDER}; }}
 QMenu::indicator {{ width: 0; }}
 QMenu::separator {{ height: 1px; background: {BORDER}; margin: 4px 8px; }}
 """
