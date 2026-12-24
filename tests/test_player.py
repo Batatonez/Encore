@@ -515,6 +515,23 @@ def test_small_delays_do_not_accumulate(monkeypatch):
 
 
 @pytest.mark.parametrize("speed", [1, 10])
+def test_click_send_cost_does_not_extend_transitions(monkeypatch, speed):
+    class ClickClock(FakeTime):
+        def send(self, event, relative=False):
+            changed = self.now
+            super().send(event, relative)
+            return changed
+
+    events = [Event(index * 0.04, "button", button="left", pressed=index % 2 == 0)
+              for index in range(400)]
+    sent = ClickClock(monkeypatch, cost=0.02).play(events, Playback(speed=speed))
+    assert [event for _, event in sent] == events
+    assert_minimum_between_changes(sent)
+    interval = max(0.04 / speed, FRAME)
+    assert [at for at, _ in sent] == pytest.approx([i * interval for i in range(len(events))])
+
+
+@pytest.mark.parametrize("speed", [1, 10])
 @pytest.mark.parametrize("kind", ["key", "button"])
 def test_same_control_changes_at_most_once_per_frame_even_across_cycles(monkeypatch, speed, kind):
     names = {"key": "w"} if kind == "key" else {"button": "left"}

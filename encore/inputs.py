@@ -3,7 +3,7 @@
 import sys
 from ctypes import c_short
 from threading import Event as Signal, Lock, Thread, current_thread
-from time import sleep
+from time import perf_counter, sleep
 
 from pynput import keyboard, mouse
 from pynput._util import win32_vks as VK
@@ -533,8 +533,8 @@ class Output:
         self._keyboard = keyboard.Controller()
         self._mouse = mouse.Controller()
 
-    def send(self, event: Event, relative=False):
-        """`relative`: o jogo prendeu o cursor, então clique e rolagem não o reposicionam."""
+    def send(self, event: Event, relative=False) -> float | None:
+        """Retorna o instante da tecla ou botão. Com `relative`, preserva a posição do cursor."""
         if event.kind == "key":
             if _WINDOWS:
                 key = _windows_output_key(event.key)
@@ -544,7 +544,7 @@ class Output:
                 key = keyboard.Key[event.key]
             action = self._keyboard.press if event.pressed else self._keyboard.release
             action(key)
-            return
+            return perf_counter()
 
         if event.kind == "wait":
             return
@@ -553,11 +553,10 @@ class Output:
             # inclusive quando o processo não foi inicializado pelo Qt.
             previous = _user32.SetThreadDpiAwarenessContext(-3)  # PER_MONITOR_AWARE
             try:
-                self._send_windows_mouse(event, relative)
+                return self._send_windows_mouse(event, relative)
             finally:
                 if previous:
                     _user32.SetThreadDpiAwarenessContext(previous)
-            return
         if event.kind == "relative":
             self._mouse.move(event.dx, event.dy)
             return
@@ -567,6 +566,7 @@ class Output:
         if event.kind == "button":
             action = self._mouse.press if event.pressed else self._mouse.release
             action(mouse.Button[event.button])
+            return perf_counter()
         elif event.kind == "scroll":
             self._mouse.scroll(event.dx, event.dy)
 
@@ -587,9 +587,11 @@ class Output:
                     _ensure_cursor_pixel(position)
             released, pressed, data = mouse.Button[event.button].value
             _send_mouse((pressed if event.pressed else released, 0, 0, data))
+            changed = perf_counter()
             sleep(0.005)
             _send_mouse(*_MOUSE_NUDGE)
             if not relative:
                 _ensure_cursor_pixel(position)
+            return changed
         elif event.kind == "scroll":
             self._mouse.scroll(event.dx, event.dy)
