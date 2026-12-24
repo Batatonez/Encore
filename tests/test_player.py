@@ -634,3 +634,79 @@ def test_existing_objects_stay_out_of_garbage_collection_while_playing():
     player.play([Event(0, "move")], Playback())
     player.wait(5)
     assert frozen[0] > 0 and gc.get_freeze_count() == 0
+
+
+def tap(key, hold=0.1):
+    return [Event(0, "key", key=key, pressed=True), Event(hold, "key", key=key)]
+
+
+def part(events, speed=1.0, count=1):
+    return Profile("Passo", "1" * 32, playback=Playback(speed=speed, count=7), events=events), count
+
+
+def pressed_keys(sent):
+    return "".join(event.key for _, event in sent if event.pressed)
+
+
+def test_sequence_plays_steps_in_order_with_their_speeds(monkeypatch):
+    clock = FakeTime(monkeypatch)
+    progress = []
+    clock.player._on_progress = lambda cycle: progress.append((cycle, *clock.player.position))
+    rest = [Event(0.2, "wait")]
+    intro, _ = part(tap("i") + rest)
+    clock.player.play([], Playback(count=2), intro,
+                      [part(tap("f") + rest, count=10), part(tap("v") + rest, 2)])
+    clock.player.wait(5)
+    assert pressed_keys(clock.sent) == "i" + ("f" * 10 + "v") * 2
+    one = [(0, n) for n in range(1, 11)] + [(1, 1)]
+    assert progress == [(cycle, *position) for cycle in (1, 2) for position in one]
+    holds = {(down[1].key, round(up[0] - down[0], 2))
+             for down, up in zip(clock.sent[::2], clock.sent[1::2])}
+    assert holds == {("i", 0.1), ("f", 0.1), ("v", 0.05)}
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_sequence_keeps_the_minimum_between_steps(monkeypatch, released):
+    clock = FakeTime(monkeypatch)
+    events = tap("f", 0.001)[:2 if released else 1]
+    clock.player.play([], Playback(count=3), None,
+                      [part(events, 10, 2), part(events), part(events, 5)])
+    clock.player.wait(5)
+    assert pressed_keys(clock.sent) == "f" * 12
+    assert_minimum_between_changes(clock.sent)
+
+
+def test_sequence_time_mode_stops_in_the_middle_of_a_step(monkeypatch):
+    clock = FakeTime(monkeypatch)
+    clock.player.play([], Playback(mode="time", seconds=0.55), None,
+                      [part(tap("f") + [Event(0.2, "wait")], count=2),
+                       part(tap("v", 10))])
+    clock.player.wait(5)
+    assert pressed_keys(clock.sent) == "ffv"
+    assert not clock.sent[-1][1].pressed
+    assert clock.sent[-1][0] == pytest.approx(0.55, abs=0.002)
+
+
+def test_sequence_stop_inside_a_step_releases_keys_and_skips_the_rest():
+    output = Output()
+    finished = []
+    player = Player(output, on_finish=finished.append)
+    player.play([], Playback(mode="forever"), None,
+                [part([KEY], count=2), part([KEY, BUTTON, Event(60, "wait")], count=5),
+                 part(tap("v"))])
+    assert output.pressed.wait(2)
+    assert player.position == (1, 1)
+    player.stop()
+    player.wait(1)
+    assert not player.active
+    assert not output.held
+    assert finished == [None]
+    assert not any(event.key == "v" for event in output.events)
+
+
+def test_sequence_forever_repeats_until_stopped(monkeypatch):
+    clock = FakeTime(monkeypatch)
+    clock.player._on_progress = lambda cycle: cycle == 4 and clock.player.stop()
+    clock.player.play([], Playback(mode="forever"), None, [part(tap("f"), count=2), part(tap("v"))])
+    clock.player.wait(5)
+    assert pressed_keys(clock.sent) == "ffv" * 3

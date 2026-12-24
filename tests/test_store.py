@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from encore.model import Event, Profile, Settings, to_dict
+from encore.model import Event, Profile, Settings, Step, profile_from_dict, to_dict
 from encore.store import Store
 
 
@@ -219,3 +219,37 @@ def test_import_discards_start_reference_from_local_profile_file(tmp_path):
     assert json.loads(path.read_bytes())["start_profile_id"] == original.start_profile_id
     imported = store.import_profile(path)
     assert imported.start_profile_id == ""
+
+
+def test_sequence_survives_reopening_and_loses_deleted_steps(tmp_path):
+    store = Store(tmp_path)
+    farm, sell = (Profile(name, uuid4().hex) for name in ("Farm", "Vender"))
+    sequence = Profile("Tudo", uuid4().hex, steps=[Step(farm.id, 10), Step(sell.id)])
+    empty = Profile("Vazia", uuid4().hex, steps=[])
+    for profile in (farm, sell, sequence, empty):
+        store.save_profile(profile)
+    assert Store(tmp_path).list_profiles() == [farm, sequence, empty, sell]
+    # Versões anteriores recusam campos novos: o perfil comum não pode ganhar nenhum.
+    assert "steps" not in json.loads((store.profiles / f"{farm.id}.json").read_bytes())
+
+    store.delete_profile(farm.id)
+    sequence.steps = [Step(sell.id)]
+    assert Store(tmp_path).list_profiles() == [sequence, empty, sell]
+
+
+def test_sequence_file_cannot_be_imported(tmp_path):
+    store = Store(tmp_path)
+    sequence = Profile("Tudo", uuid4().hex, steps=[Step(uuid4().hex, 2)])
+    store.save_profile(sequence)
+    with pytest.raises(ValueError, match="sequência"):
+        store.import_profile(store.profiles / f"{sequence.id}.json")
+    assert store.list_profiles() == [sequence]
+
+
+@pytest.mark.parametrize("steps", [
+    None, {}, [1], [{"profile_id": "x", "count": 1}], [{"profile_id": "1" * 32}],
+    *([{"profile_id": "1" * 32, "count": count}] for count in (0, 10_000, True, 1.5))])
+def test_invalid_steps_are_rejected(steps):
+    data = to_dict(Profile("Tudo", uuid4().hex, steps=[]))
+    with pytest.raises(ValueError):
+        profile_from_dict({**data, "steps": steps})

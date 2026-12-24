@@ -52,6 +52,16 @@ def _read_profile(data: bytes) -> Profile:
         raise ValueError("Número do perfil fora do limite") from error
 
 
+def forget_profile(profile: Profile, id: str) -> bool:
+    """Tira de `profile` o que aponta para o perfil `id`. Verdadeiro se algo mudou."""
+    before = (profile.start_profile_id, profile.steps)
+    if profile.start_profile_id == id:
+        profile.start_profile_id = ""
+    if profile.steps is not None:
+        profile.steps = [step for step in profile.steps if step.profile_id != id]
+    return before != (profile.start_profile_id, profile.steps)
+
+
 class Store:
     def __init__(self, folder: Path | None = None):
         if folder is None:
@@ -87,8 +97,8 @@ class Store:
     def delete_profile(self, id: str) -> None:
         path = self._profile_path(id)
         for profile in self.list_profiles():
-            if profile.start_profile_id == id:
-                self.save_profile(replace(profile, start_profile_id=""))
+            if forget_profile(profile, id):
+                self.save_profile(profile)
         path.unlink(missing_ok=True)
 
     def load_settings(self) -> Settings:
@@ -127,6 +137,8 @@ class Store:
         if data.count(b"{") > 1_000_010 or data.count(b"[") > 100:
             raise ValueError("Estrutura do perfil excede o limite")
         profile = _read_profile(data)
+        if profile.steps is not None:
+            raise ValueError("uma sequência depende de outros perfis e não pode ser importada")
         profile.id = uuid4().hex
         profile.hotkey = ""
         profile.start_profile_id = ""

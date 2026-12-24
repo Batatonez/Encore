@@ -132,6 +132,13 @@ QPushButton[kind="icon"] {{
 QPushButton[kind="icon"]:hover {{ background: {HOVER}; border-color: transparent; }}
 QPushButton[kind="icon"]:focus {{ border-color: {ACCENT}; }}
 
+QPushButton[kind="order"] {{
+    background: transparent; border-color: transparent; border-radius: 5px; padding: 0;
+    min-width: 22px; max-width: 22px; min-height: 14px; max-height: 14px;
+}}
+QPushButton[kind="order"]:hover {{ background: {HOVER}; }}
+QPushButton[kind="order"]:focus {{ border-color: {ACCENT}; }}
+
 QPushButton[kind="selector"] {{ border-radius: 10px; min-height: 38px; max-height: 38px; }}
 
 QPushButton[kind="transport"] {{

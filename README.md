@@ -9,8 +9,9 @@ O Encore grava ações do mouse e do teclado e repete a macro no Windows.
 - Ajustar a velocidade de 0,5x a 10x.
 - Repetir por quantidade, por tempo ou sem parar.
 - Em **Ao iniciar**, escolha outro perfil para rodar uma vez antes da repetição.
+- Em **Nova sequência**, toque vários perfis em ordem, cada um quantas vezes quiser. Por exemplo: "Farm" 10 vezes, depois "Vender" 1 vez, e repetir tudo.
 - Parada de emergência e contagem antes de gravar.
-- Exportar e importar perfis.
+- Exportar e importar perfis. Sequências não são exportadas, porque dependem dos outros perfis.
 
 Atalhos padrão: **F8** grava, **F9** repete e **F10** para tudo.
 

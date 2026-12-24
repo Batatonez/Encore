@@ -2,6 +2,7 @@
 
 import gc
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from threading import TIMEOUT_MAX, Event as Signal, Lock, Thread, current_thread
 
@@ -22,6 +23,7 @@ class Player:
         self._lock = Lock()
         self._thread: Thread | None = None
         self._cancel = Signal()
+        self.position = (0, 1)  # passo da sequência e repetição dele
         self._changed: dict[tuple[str, str], float] = {}  # quando cada tecla ou botão mudou
 
     @property
@@ -29,16 +31,21 @@ class Player:
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
 
-    def play(self, events, playback: Playback, start_profile: Profile | None = None) -> None:
+    def play(self, events, playback: Playback, start_profile: Profile | None = None,
+             steps: Sequence[tuple[Profile, int]] = ()) -> None:
+        """`steps` são os perfis de uma sequência e quantas vezes tocar cada um, no lugar de `events`."""
+        parts = ([(tuple(profile.events), profile.playback.speed, count) for profile, count in steps]
+                 or [(tuple(events), playback.speed, 1)])
         while True:
             with self._lock:
                 thread = self._thread
                 if thread is None or not thread.is_alive():
                     self._cancel.clear()
+                    self.position = (0, 1)
                     intro = tuple(start_profile.events) if start_profile else ()
                     intro_speed = start_profile.playback.speed if start_profile else 1.0
                     self._thread = Thread(
-                        target=self._run, args=(tuple(events), replace(playback), intro, intro_speed),
+                        target=self._run, args=(parts, replace(playback), intro, intro_speed),
                         daemon=True,
                     )
                     self._thread.start()
@@ -67,7 +74,7 @@ class Player:
             delay = deadline - time.perf_counter()
         return self._cancel.is_set()
 
-    def _run(self, events: tuple[Event, ...], playback: Playback,
+    def _run(self, parts: list[tuple[tuple[Event, ...], float, int]], playback: Playback,
              intro: tuple[Event, ...], intro_speed: float) -> None:
         error = None
         self._changed.clear()
@@ -76,7 +83,7 @@ class Player:
             # Uma coleta completa percorre todos os eventos de todos os perfis e para as
             # threads por dezenas de ms. Congelado, o que já existe fica fora dela.
             gc.freeze()
-            if events:
+            if any(events for events, _, _ in parts):
                 if self._ready is not None:
                     deadline = time.perf_counter() + 2
                     while not self._cancel.is_set() and time.perf_counter() < deadline:
@@ -85,7 +92,7 @@ class Player:
                 if intro and not self._cancel.is_set():
                     self._play_cycle(intro, intro_speed, time.perf_counter(), float("inf"))
                 if not self._cancel.is_set():
-                    self._repeat(events, playback)
+                    self._repeat(parts, playback)
         except Exception as exc:
             error = exc
         finally:
@@ -94,18 +101,21 @@ class Player:
             if self._on_finish is not None:
                 self._on_finish(error)
 
-    def _repeat(self, events: tuple[Event, ...], playback: Playback) -> None:
+    def _repeat(self, parts: list[tuple[tuple[Event, ...], float, int]], playback: Playback) -> None:
         deadline = (time.perf_counter() + playback.seconds
                     if playback.mode == "time" else float("inf"))
         cycle = 1
-        while not self._cancel.is_set() and time.perf_counter() < deadline:
-            started = time.perf_counter()
-            if self._on_progress is not None:
-                self._on_progress(cycle)
-            self._play_cycle(events, playback.speed, started, deadline)
-            self._wait_until(started + 0.01)
-            if playback.mode == "count" and cycle >= playback.count:
-                return
+        while playback.mode != "count" or cycle <= playback.count:
+            for index, (events, speed, count) in enumerate(parts):
+                for repetition in range(1, count + 1):
+                    started = time.perf_counter()
+                    if self._cancel.is_set() or started >= deadline:
+                        return
+                    self.position = (index, repetition)
+                    if self._on_progress is not None:
+                        self._on_progress(cycle)
+                    self._play_cycle(events, speed, started, deadline)
+                    self._wait_until(started + 0.01)
             cycle += 1
 
     def _play_cycle(
