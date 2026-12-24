@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QToolTip, QVBoxLayout, QWidget,
 )
 
-from encore.actions import Action, Timeline
+from encore.actions import SHORTEST_SECONDS, Action, Timeline
 from encore.model import Event, Profile
 from encore.ui import style
 from encore.ui.controller import MAX_EVENTS, Controller
@@ -320,7 +320,19 @@ class Editor(QWidget):
         self.timeline.moved.connect(self._move)
         self.timeline.resized.connect(self._resize)
         self.timeline.erased.connect(self._erase_selected)
+        self.timeline.marked.connect(self._marked)
         controller.about_to_play.connect(self.commit)
+        self.play_button = QPushButton("Tocar daqui")
+        self.play_button.setIcon(style.icon("play", style.TEXT))
+        self.play_button.setToolTip(tip("Toca uma vez, daqui até o fim do macro"))
+        self.play_button.clicked.connect(lambda: self._play_from())
+        self.section_button = QPushButton("Regravar trecho")
+        self.section_button.setIcon(style.icon("record", style.RED))
+        self.section_button.setToolTip(tip(
+            "O macro toca até o início do trecho, e daí em diante você grava de novo"))
+        self.section_button.clicked.connect(lambda: self._record_section())
+        self.section_text = label(role="muted", size=12)
+        self.section_text.setWordWrap(True)
         self.list.selectionModel().selectionChanged.connect(self._selection_changed)
 
         header = QHBoxLayout()
@@ -329,14 +341,24 @@ class Editor(QWidget):
         header.addWidget(self.back_button)
         header.addWidget(self.title, 1)
         header.addWidget(self.undo_button)
+        section = QHBoxLayout()
+        section.setContentsMargins(20, 4, 20, 0)
+        section.setSpacing(8)
+        for button in (self.play_button, self.section_button):
+            button.setFont(style.font())
+            button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            section.addWidget(button)
+        section.addSpacing(4)
+        section.addWidget(self.section_text, 1)
         hint = QHBoxLayout()
-        hint.setContentsMargins(20, 12, 20, 8)
+        hint.setContentsMargins(20, 8, 20, 4)
         hint.addWidget(self.caption)
         body = QWidget()
         inside = QVBoxLayout(body)
         inside.setContentsMargins(0, 8, 0, 8)
         inside.setSpacing(0)
         inside.addWidget(self.timeline)
+        inside.addLayout(section)
         inside.addLayout(hint)
         inside.addWidget(self.list, 1)
         # Só rola numa tela baixa, onde a linha do tempo e três linhas da lista não cabem.
@@ -394,13 +416,61 @@ class Editor(QWidget):
 
     def _pick(self, row: int) -> None:
         if row < 0:
+            self.timeline.mark = None
             self.list.clearSelection()
+            self._show_section()
         else:
             self.list.setCurrentIndex(self.model.index(row))
 
     def _selection_changed(self) -> None:
         self.timeline.select(self.list.selected_rows())
         self._show_caption()
+        self._show_section()
+
+    def _marked(self) -> None:
+        self.list.clearSelection()
+        self._show_section()
+
+    def _section(self) -> tuple[float, float] | None:
+        """O que foi marcado na régua ou, sem isso, o que as ações escolhidas ocupam."""
+        chosen = [self._timeline.actions[row] for row in self.list.selected_rows()]
+        if self.timeline.mark is not None or not chosen:
+            return self.timeline.mark
+        return min(a.start for a in chosen), max(a.end for a in chosen)
+
+    def _show_section(self) -> None:
+        section = self._section()
+        start, end = section or (0.0, 0.0)
+        long = end - start >= SHORTEST_SECONDS
+        self.play_button.setEnabled(section is not None and start < self._events[-1].t)
+        self.section_button.setEnabled(long)
+        if section is None:
+            text = "Arraste na régua para marcar um trecho" if self._events else ""
+        elif long:
+            text = (f"De {format_time(start, tenths=True)} a {format_time(end, tenths=True)} "
+                    f"({format_seconds(end - start)})")
+        else:
+            text = f"Em {format_time(start, tenths=True)}. Arraste na régua para marcar um trecho"
+        self.section_text.setText(text)
+
+    def _play_from(self) -> None:
+        start, _ = self._section()
+        self.controller.play_from(start)
+
+    def _record_section(self) -> None:
+        start, end = self._section()
+        self.controller.record_section(
+            start, end, lambda events, stop: self._put_section(events, start, stop))
+
+    def _put_section(self, events: list[Event], start: float, end: float) -> None:
+        def first(timeline: Timeline) -> int:
+            return next((a.id for a in timeline.actions if a.end > start), 0)
+
+        timeline = Timeline(events)
+        self._change(timeline, first(timeline), first(self._timeline))
+        if self._timeline is timeline:
+            self.timeline.set_mark(start, end)  # para conferir com Tocar daqui
+            self.controller.notice.emit("Trecho regravado. Desfazer traz o anterior de volta", False)
 
     def _erase_selected(self) -> None:
         rows = self.list.selected_rows()
@@ -470,6 +540,7 @@ class Editor(QWidget):
         if index.isValid():
             self.list.setCurrentIndex(index)
         self._show_caption()
+        self._show_section()
 
     def _show_caption(self) -> None:
         count = self.model.rowCount()

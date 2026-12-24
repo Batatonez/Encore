@@ -112,6 +112,11 @@ QLabel[role="secondary"] {{ color: {SECONDARY}; }}
 QLabel[role="muted"] {{ color: {MUTED}; }}
 QLabel[role="secondary"]:disabled, QLabel[role="muted"]:disabled {{ color: {DISABLED}; }}
 QLabel[role="name"]:disabled {{ color: {SECONDARY}; }}
+QLabel#turn {{
+    background: {HOVER}; padding: 10px 17px;
+    border-bottom-left-radius: 13px; border-bottom-right-radius: 13px;
+}}
+QLabel#turn[live="record"] {{ background: {RED_FILL}; color: {ACCENT}; }}
 QToolTip {{ background: {RAISED}; color: {TEXT}; border: 1px solid {BORDER}; padding: 4px 6px; }}
 
 QPushButton {{

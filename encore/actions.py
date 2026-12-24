@@ -1,5 +1,6 @@
 """Eventos agrupados em ações que uma pessoa reconhece, e as edições de volta para eventos."""
 
+from bisect import bisect_left
 from dataclasses import dataclass, fields, replace
 from operator import attrgetter
 
@@ -283,3 +284,123 @@ class Timeline:
             result.append(Event(end, "wait"))  # apagar o final não muda a duração do ciclo
         timeline = Timeline(result)
         return timeline, timeline._owner[found] if found >= 0 else -1
+
+
+# Cortes no tempo: tocar a partir de um ponto e trocar um trecho por outra gravação.
+
+def _cut(events: list[Event], t: float) -> int:
+    """Índice do primeiro evento depois do corte. O que se solta no instante exato já acabou."""
+    cut = index = bisect_left(events, t, key=attrgetter("t"))
+    while index < len(events) and events[index].t == t:
+        event = events[index]
+        index += 1
+        if event.kind in ("key", "button"):
+            if event.pressed:
+                break
+            cut = index
+    return cut
+
+
+def _held(events: list[Event]) -> dict[tuple[str, str], Event]:
+    """O que fica apertado no fim, e o aperto de cada um dizendo se o cursor estava preso."""
+    held: dict[tuple[str, str], Event] = {}
+    turned = float("-inf")
+    for event in events:
+        if event.kind in ("move", "relative"):
+            turned = event.t if event.kind == "relative" else float("-inf")
+        elif event.kind in ("key", "button"):
+            control = event.kind, event.key or event.button
+            if not event.pressed:
+                held.pop(control, None)
+            elif control not in held:
+                if event.kind == "button" and event.locked is None:
+                    event = replace(event, locked=_modes(event, event.t - turned)[0])
+                held[control] = event
+    return held
+
+
+def _place(events: list[Event]) -> tuple[int, int] | None:
+    """Onde os eventos deixam o cursor; None se não dizem."""
+    return next(((e.x, e.y) for e in reversed(events) if e.kind in ("move", "button", "scroll")), None)
+
+
+def _last_turn(events: list[Event]) -> float:
+    """Quando foi o giro, se o último movimento foi um."""
+    last = next((e for e in reversed(events) if e.kind in ("move", "relative")), None)
+    return last.t if last is not None and last.kind == "relative" else float("-inf")
+
+
+def _released(press: Event, t: float, before: list[Event]) -> Event:
+    if press.kind == "key":
+        return replace(press, t=t, pressed=False)
+    x, y = _place(before)
+    # Depois de um giro, levar o cursor a um lugar para soltar o botão giraria a câmera.
+    locked = press.locked or _last_turn(before) >= 0
+    return replace(press, t=t, x=x, y=y, pressed=False, locked=locked)
+
+
+def _after(events: list[Event], cut: int) -> list[Event]:
+    """O que vem depois do corte. Em macro antigo, um clique depende do giro que ficou para trás."""
+    result = events[cut:]
+    turned = _last_turn(events[:cut])
+    for index, event in enumerate(result):
+        if event.kind in ("move", "relative"):
+            break
+        if event.kind in ("button", "scroll") and event.locked is None:
+            result[index] = replace(event, locked=_modes(event, event.t - turned)[0])
+    return result
+
+
+def played_from(events: list[Event], t: float) -> list[Event]:
+    """O macro de t em diante, começando com o cursor no lugar e com o que já estava apertado."""
+    cut = _cut(events, t)
+    before = events[:cut]
+    entry = [replace(press, t=0.0) for press in _held(before).values()]
+    place = _place(before)
+    if place is not None:
+        arrive = Event(0.0, "move", x=place[0], y=place[1])
+        grabbed = [e for e in entry if e.kind == "button" and not e.locked]
+        if not grabbed:
+            entry.insert(0, arrive)
+        elif (grabbed[-1].x, grabbed[-1].y) != place:
+            entry.append(arrive)  # um arrasto pega no lugar de origem e vai até onde estava
+    return entry + [replace(e, t=e.t - t) for e in _after(events, cut)]
+
+
+def played_until(events: list[Event], t: float) -> list[Event]:
+    return events[:_cut(events, t)] + [Event(t, "wait")]
+
+
+def with_section(events: list[Event], start: float, end: float, new: list[Event]) -> list[Event]:
+    """Troca o trecho pela gravação nova; o resto anda junto.
+
+    Em cada emenda, fica apertado só o que a parte seguinte tinha apertado: no início, o que a
+    pessoa segurava ao assumir; no fim, o que o macro segurava naquele ponto.
+    """
+    cut = _cut(events, start)
+    resume = len(events) if end >= events[-1].t else _cut(events, end)
+    result = events[:cut]
+    held = _held(result)
+    fresh, kept = [], set()
+    for event in new:
+        control = event.kind, event.key or event.button
+        if event.pressed and event.t < SHORTEST_SECONDS and control in held and control not in kept:
+            kept.add(control)  # já vinha apertado e continua: não solta nem aperta de novo
+        elif event.kind != "wait":
+            fresh.append(replace(event, t=start + event.t))
+    result += [_released(press, start, events[:cut])
+               for control, press in held.items() if control not in kept]
+    result += fresh
+
+    join = start + new[-1].t
+    held = _held(result)
+    wanted = _held(events[:resume]) if resume < len(events) else {}
+    result += [_released(press, join, result)
+               for control, press in held.items() if control not in wanted]
+    result += [replace(press, t=join) for control, press in wanted.items() if control not in held]
+    result += [replace(e, t=max(join, e.t + join - end)) for e in _after(events, resume)]
+    finish = max(join, result[-1].t if result else join)
+    result += [_released(press, finish, result) for press in _held(result).values()]
+    if result[-1].t < finish:
+        result.append(Event(finish, "wait"))
+    return result

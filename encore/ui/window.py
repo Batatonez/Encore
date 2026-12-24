@@ -7,7 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QEasingCurve, QRect, QSize, QStandardPaths, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
-    QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QListWidget, QListWidgetItem,
+    QApplication, QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QListWidget, QListWidgetItem,
     QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
@@ -98,6 +98,7 @@ class Window(QWidget):
         self.controller = controller
         controller.confirm = self.ask
         self._drag_from = None
+        self._reopen = False  # o painel fechou para o jogo aparecer e volta no fim
 
         self.setWindowTitle("Encore")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -110,6 +111,12 @@ class Window(QWidget):
         column.setSpacing(0)
         column.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
         column.addWidget(self._build_bar())
+        self.turn_bar = label(size=15)
+        self.turn_bar.setObjectName("turn")
+        self.turn_bar.setFixedWidth(WIDTH - 2)
+        self.turn_bar.setWordWrap(True)
+        self.turn_bar.hide()
+        column.addWidget(self.turn_bar, 0, Qt.AlignmentFlag.AlignHCenter)
         column.addWidget(self._build_notice())
         column.addWidget(self._build_panel())
 
@@ -121,6 +128,7 @@ class Window(QWidget):
         controller.changed.connect(self.refresh)
         controller.cycle_changed.connect(self._refresh_readout)
         controller.notice.connect(self.show_notice)
+        controller.your_turn.connect(QApplication.beep)
         controller.ready_to_close.connect(self.close)
         app = QGuiApplication.instance()
         app.screenAdded.connect(self._watch_screen)
@@ -523,13 +531,19 @@ class Window(QWidget):
 
         self._show_name()
         self._refresh_readout()
-        if recording:
+        if recording or c.turn_left is not None:
             self._clock.start()
         else:
             self._clock.stop()
         self._refresh_list()
         self._refresh_detail()
         self.editor.sync()
+        if c.from_editor and self.expanded:
+            self._reopen = True
+            self.set_expanded(False)
+        elif idle and self._reopen:
+            self._reopen = False
+            self.set_expanded(True)
         for field, widget in self.hotkeys.items():
             widget.show_state(format_hotkey(getattr(settings, field)), c.capturing == field)
         self.countdown.set_value(settings.countdown)
@@ -547,14 +561,19 @@ class Window(QWidget):
     def _refresh_readout(self) -> None:
         c = self.controller
         color, size = style.TEXT, 18
-        if c.state is State.COUNTDOWN:
+        self._refresh_turn()
+        if c.state is State.COUNTDOWN and c.from_editor:
+            status, figure, color = "Começa em", str(c.count_left), style.ACCENT
+        elif c.turn_left is not None:
+            status, figure, color = "Sua vez em", f"{c.turn_left} s", style.ACCENT
+        elif c.state is State.COUNTDOWN:
             status, figure, color = "Gravando em", str(c.count_left), style.RED_TEXT
         elif c.state is State.RECORDING:
             status, figure, color = "Gravando", format_time(c.elapsed, tenths=True), style.RED_TEXT
         elif c.state is State.PLAYING and c.cycle == 0:
             status, figure, color, size = "Iniciando", c.starting_name, style.ACCENT, 12
         elif c.state is State.PLAYING:
-            playback = c.current.playback
+            playback = c.playback
             status, figure, color = "Repetindo", f"Ciclo {c.cycle}", style.ACCENT
             if c.playing_steps:
                 index, repetition = c.player.position
@@ -581,6 +600,22 @@ class Window(QWidget):
             figure, Qt.TextElideMode.ElideRight, self.figure.width()) if initiating else figure)
         self.figure.setToolTip(tip(figure) if initiating else "")
         self.figure.setStyleSheet(f"color: {color};")
+
+    def _refresh_turn(self) -> None:
+        """De quem é a vez, escrito grande, ao tocar de um ponto ou regravar um trecho."""
+        c = self.controller
+        text = ""
+        if c.recording_section:
+            key, stop = (format_hotkey(getattr(c.settings, name))
+                         for name in ("record_hotkey", "stop_hotkey"))
+            text = f"Sua vez: faça o trecho de novo. {key or 'Parar'} termina, {stop} cancela"
+        elif c.turn_left is not None:
+            text = f"Espere, o macro está tocando. Sua vez em {c.turn_left} s"
+        elif c.from_editor and c.state is State.COUNTDOWN:
+            text = "Clique no jogo e espere: o macro vai tocar"
+        self.turn_bar.setText(text)
+        self.turn_bar.setVisible(bool(text))
+        restyle(self.turn_bar, "live", "record" if c.recording_section else "")
 
     def _duration(self, profile: Profile) -> float:
         if profile.steps is None:

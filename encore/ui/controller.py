@@ -1,18 +1,24 @@
 """Estados do Encore: liga gravador, repetidor, atalhos e disco à janela."""
 
 import gc
+import math
 import re
 import time
+from contextlib import suppress
 from dataclasses import replace
 from enum import Enum, auto
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
+from encore.actions import played_from, played_until, with_section
+from encore.inputs import prioritize
 from encore.model import Event, Playback, Profile, Step
 
 MAX_EVENTS = 1_000_000  # limite do formato, ver encore/model.py
+_LISTEN_SECONDS = 3.0  # quanto antes da vez da pessoa o mouse dela passa a ser ouvido
 
 GENERAL_HOTKEYS = {
     "stop_hotkey": "Parada de emergência",
@@ -73,6 +79,7 @@ class Controller(QObject):
     cycle_changed = Signal()
     notice = Signal(str, bool)  # texto, é erro
     about_to_play = Signal()  # o editor aplica o tempo que está sendo digitado
+    your_turn = Signal()  # ao regravar um trecho, acabou a parte do macro
     emergency = Signal()  # a janela fecha a pergunta que estiver aberta
     ready_to_close = Signal()
 
@@ -99,6 +106,14 @@ class Controller(QObject):
         self._target: Profile | None = None
         self._recording_undo: tuple[Profile, list[Event]] | None = None
         self._recording_since = 0.0
+        self.playback = Playback()  # o que está tocando agora
+        self.from_editor = False  # tocando de um ponto ou regravando um trecho
+        # Trecho sendo regravado: início, fim, o macro inteiro e quem recebe o resultado.
+        self._section: tuple[float, float, list[Event], object] | None = None
+        self._turn_due = False  # falso assim que alguém cancela
+        self._turn_at = 0.0
+        self._down: dict[tuple[str, str], Event] = {}  # o que a pessoa segura enquanto espera
+        self._handover = Lock()
         self._hub_ok = False
         # Emergências apertadas (só a thread do hub soma) e tratadas (só a da interface).
         self._stops_pressed = 0
@@ -116,6 +131,8 @@ class Controller(QObject):
 
         self._countdown = QTimer(self, interval=1000)
         self._countdown.timeout.connect(self._tick)
+        self._listen_later = QTimer(self, singleShot=True)
+        self._listen_later.timeout.connect(self._listen)
         self._save_later = QTimer(self, interval=400, singleShot=True)
         self._save_later.timeout.connect(self.save_pending)
         self._close_check = QTimer(self, interval=50)
@@ -129,7 +146,7 @@ class Controller(QObject):
         self._play_finished.connect(self._on_finished, queued)
 
         self.hub = make_hub(self._hub_event, self._hub_hotkey)
-        self.player = make_player(self._player_progress, self._play_finished.emit)
+        self.player = make_player(self._player_progress, self._player_finished)
         self.player._stop_pending = lambda: self._stop_pending
 
     # Início e fim
@@ -234,13 +251,21 @@ class Controller(QObject):
     # Chamados nas threads do hub e do player: nada aqui pode demorar
 
     def _hub_event(self, event: Event) -> None:
-        if self.recorder.active:
-            if self.recorder.feed(event) == MAX_EVENTS:
-                self._limit_reached.emit()
+        with self._handover:
+            if self._turn_due and event.kind in ("key", "button"):
+                control = event.kind, event.key or event.button
+                if event.pressed:
+                    self._down.setdefault(control, event)
+                else:
+                    self._down.pop(control, None)
+            full = self.recorder.active and self.recorder.feed(event) == MAX_EVENTS
+        if full:
+            self._limit_reached.emit()
 
     def _hub_hotkey(self, combo: str, late: float = 0) -> None:
         if combo == self.settings.stop_hotkey:
             self._stops_pressed += 1
+            self._turn_due = False
             self.player.stop()  # só sinaliza; não espera a interface
         if (self.recorder.active and self.recorder.cut is None  # vale a primeira parada
                 and combo in (self.settings.stop_hotkey, self.settings.record_hotkey)):
@@ -249,10 +274,28 @@ class Controller(QObject):
 
     def _player_progress(self, cycle: int) -> None:
         self.cycle = cycle
+        if self._section is not None:
+            self._turn_at = time.monotonic() + self._section[0]
         # Macro muito curto gera milhares de ciclos: um aviso por vez na fila basta.
         if not self._cycle_queued:
             self._cycle_queued = True
             self._cycle_started.emit()
+
+    def _player_finished(self, error: Exception | None) -> None:
+        if self._turn_due and error is None:
+            # A gravação começa aqui, sem esperar a interface, com o que a pessoa já segura.
+            with self._handover:
+                self.recorder.start()
+                down = list(self._down.items())
+                for _, event in down:
+                    self.recorder.feed(replace(event, t=0))
+            # O macro pode ter soltado a mesma tecla: sem isto, o jogo a veria solta.
+            with suppress(OSError):
+                for control, event in down:
+                    self.player.press(event)
+                    if control not in self._down:  # a pessoa soltou bem agora
+                        self.player.press(replace(event, pressed=False))
+        self._play_finished.emit(error)
 
     # Atalhos
 
@@ -369,7 +412,11 @@ class Controller(QObject):
     def toggle_record(self, by_click: bool = False) -> None:
         if self._closing:
             return
-        if self.state is State.RECORDING:
+        if self._section is not None and self.state is State.RECORDING:
+            self._end_section(keep=True, drop_last_click=by_click)
+        elif self._section is not None and self.state is State.PLAYING:
+            self._stop_player()
+        elif self.state is State.RECORDING:
             self._finish_recording(drop_last_click=by_click)
         elif self.state is State.COUNTDOWN:
             self._cancel_countdown()
@@ -395,13 +442,17 @@ class Controller(QObject):
             # Uma sequência não guarda macro: a gravação vai para um perfil novo.
             self._target = (profile if profile and profile.steps is None
                             else self._blank_profile("Macro"))
-            self.count_left = self.settings.countdown
-            if self.count_left:
-                self.state = State.COUNTDOWN
-                self._countdown.start()
-                self.changed.emit()
-            else:
-                self._begin_recording()
+            self._count_down(self._begin_recording)
+
+    def _count_down(self, then) -> None:
+        self._then = then
+        self.count_left = self.settings.countdown
+        if self.count_left:
+            self.state = State.COUNTDOWN
+            self._countdown.start()
+            self.changed.emit()
+        else:
+            then()
 
     def _tick(self) -> None:
         self.count_left -= 1
@@ -409,11 +460,12 @@ class Controller(QObject):
             self.changed.emit()
         else:
             self._countdown.stop()
-            self._begin_recording()
+            self._then()
 
     def _cancel_countdown(self) -> None:
         self._countdown.stop()
-        self._target = None
+        self._target = self._section = None
+        self.from_editor = False
         self.state = State.IDLE
         self.changed.emit()
 
@@ -438,7 +490,9 @@ class Controller(QObject):
             self.notice.emit(problem, True)
 
     def _on_limit(self) -> None:
-        if self.state is State.RECORDING:
+        if self._section is not None and self.state is State.RECORDING:
+            self._end_section(keep=True)
+        elif self.state is State.RECORDING:
             target = self._target
             previous = target.events
             self._finish_recording(drop_last_click=False)
@@ -452,14 +506,17 @@ class Controller(QObject):
             else:
                 self.notice.emit(message, False)
 
-    def _finish_recording(self, drop_last_click: bool) -> None:
+    def _stop_capture(self, drop_last_click: bool) -> tuple[list[Event], str]:
         try:
             problem = self.hub.stop_motion()
         except OSError as error:
             problem, self._hub_ok = str(error), False
         self._register_hotkeys()
         gc.enable()
-        events = self.recorder.stop(drop_last_click=drop_last_click)[:MAX_EVENTS]
+        return self.recorder.stop(drop_last_click=drop_last_click)[:MAX_EVENTS], problem
+
+    def _finish_recording(self, drop_last_click: bool) -> None:
+        events, problem = self._stop_capture(drop_last_click)
         target, self._target = self._target, None
         self.state = State.IDLE
         if events:
@@ -503,13 +560,144 @@ class Controller(QObject):
         self.notice.emit("O macro anterior foi restaurado", False)
         self.changed.emit()
 
+    # Tocar de um ponto e regravar um trecho
+
+    def _can_start_from_editor(self) -> bool:
+        profile = self.current
+        if (self._closing or self._asking or self.state is not State.IDLE
+                or profile is None or profile.steps is not None or not profile.events):
+            return False
+        if not self._hub_ok:
+            self.notice.emit("Sem acesso ao mouse e ao teclado. Feche e abra o Encore", True)
+            return False
+        self.cancel_capture()
+        self.save_pending()
+        return not self._stop_pending
+
+    def play_from(self, t: float) -> None:
+        """Toca uma vez, do instante t até o fim, sem o "Ao iniciar"."""
+        if self._can_start_from_editor():
+            events = played_from(self.current.events, t)
+            playback = Playback(self.current.playback.speed)
+            self.from_editor = True
+            self._count_down(lambda: self._play(events, playback))
+
+    def record_section(self, start: float, end: float, done) -> None:
+        """Toca até o início do trecho e grava dali. `done` recebe o macro novo e o novo fim do trecho."""
+        if not self._can_start_from_editor():
+            return
+        found, intro = self._find_intro()
+        if found:
+            self._target = self.current
+            self._section = start, end, self.current.events, done
+            self.from_editor = True
+            self._count_down(lambda: self._play_to_section(intro))
+
+    def _play_to_section(self, intro: Profile | None) -> None:
+        start, _, events, _ = self._section
+        self._down.clear()
+        self._turn_due = True
+        # O resto pode ser da pessoa, já se preparando para a vez dela.
+        self.hub.set_hotkeys([combo for combo in [self.settings.record_hotkey] if combo],
+                             emergency=self.settings.stop_hotkey)
+        # A 1x, para o jogo estar no mesmo ponto em que o trecho foi gravado.
+        lead = start + (duration(intro) / intro.playback.speed if intro else 0)
+        self._turn_at = time.monotonic() + lead
+        if lead > _LISTEN_SECONDS:
+            # Ouvir o mouse pesa na repetição: só no fim, a tempo de ver o que a pessoa já segura.
+            self._listen_later.start(int(min((lead - _LISTEN_SECONDS) * 1000, 2**31 - 1)))
+        else:
+            self._listen()
+        if self._stop_pending or not self._turn_due:
+            self._end_section()
+            return
+        self._play(played_until(events, start), Playback(), intro)
+
+    def _listen(self) -> None:
+        try:
+            problem = self.hub.start_motion()
+        except OSError as error:
+            problem = str(error)
+            self._stop_player()
+        if problem:
+            self.notice.emit(problem, True)
+
+    def _stop_player(self) -> None:
+        self._turn_due = False
+        self.player.stop()
+
+    @property
+    def turn_left(self) -> int | None:
+        """Segundos até a vez da pessoa, enquanto o macro toca até o trecho."""
+        if self._section is None or self.state is not State.PLAYING:
+            return None
+        return max(1, math.ceil(self._turn_at - time.monotonic()))
+
+    @property
+    def recording_section(self) -> bool:
+        return self._section is not None and self.state is State.RECORDING
+
+    def _begin_turn(self) -> None:
+        if self._listen_later.isActive():  # a interface estava ocupada
+            self._listen_later.stop()
+            self._listen()
+            if not self._turn_due:
+                self._end_section()
+                return
+        prioritize(True)  # o player acabou de tirar a prioridade
+        gc.disable()
+        self._recording_since = time.monotonic()
+        self.state = State.RECORDING
+        self.changed.emit()
+        self.your_turn.emit()
+
+    def _end_section(self, keep: bool = False, drop_last_click: bool = False,
+                     error: Exception | None = None) -> None:
+        self._turn_due = False
+        self._listen_later.stop()
+        new, problem = self._stop_capture(drop_last_click)
+        if self.state is State.RECORDING:
+            prioritize(False)
+        start, end, events, done = self._section
+        target, self._target, self._section = self._target, None, None
+        self.from_editor = False
+        self.state = State.IDLE
+        self.changed.emit()
+        if error is not None:
+            self.notice.emit(f"A regravação parou por causa de um erro: {error}. O macro não mudou", True)
+        elif not keep:
+            self.notice.emit("Regravação cancelada. O macro não mudou", False)
+        elif not new:
+            self.notice.emit("Nada foi gravado. O macro não mudou", False)
+        elif (target is not self.current or target.events is not events
+              or not any(profile is target for profile in self.profiles)):
+            self.notice.emit("O perfil mudou durante a regravação, então ela foi descartada", True)
+        else:
+            done(with_section(events, start, end, new), start + new[-1].t)
+            self.save_pending()
+        if problem:
+            self.notice.emit(problem, True)
+
     # Repetir
+
+    def _find_intro(self) -> tuple[bool, Profile | None]:
+        """O perfil de "Ao iniciar", se houver. Falso se ele foi escolhido e não pode tocar."""
+        intro = next((p for p in self.macros if p.id == self.current.start_profile_id
+                      and p is not self.current and p.events), None)
+        if self.current.start_profile_id and intro is None:
+            self.notice.emit("O perfil de “Ao iniciar” está indisponível ou vazio. "
+                             "Grave esse perfil ou escolha outro em “Ao iniciar”, incluindo “Nada”.",
+                             True)
+            return False, None
+        return True, intro
 
     def toggle_play(self) -> None:
         if self._closing:
             return
         if self.state is State.PLAYING:
-            self.player.stop()
+            self._stop_player()
+        elif self.state is State.COUNTDOWN and self._target is None:
+            self._cancel_countdown()  # ia tocar de um ponto
         elif self.state is not State.IDLE:
             self.notice.emit("Pare a gravação antes de repetir", False)
         elif not self._hub_ok:
@@ -523,29 +711,29 @@ class Controller(QObject):
         elif self.current.steps is None and not self.current.events:
             self.notice.emit("Este perfil ainda não tem macro. Grave um primeiro", False)
         else:
-            intro = next((p for p in self.macros if p.id == self.current.start_profile_id
-                          and p is not self.current and p.events), None)
-            if self.current.start_profile_id and intro is None:
-                self.notice.emit("O perfil de “Ao iniciar” está indisponível ou vazio. "
-                                 "Grave esse perfil ou escolha outro em “Ao iniciar”, incluindo “Nada”.",
-                                 True)
+            found, intro = self._find_intro()
+            if not found:
                 return
             self.cancel_capture()
             self.about_to_play.emit()
             self.save_pending()
             if self._stop_pending:
                 return
-            self.starting_name = intro.name if intro else ""
-            self.cycle = 0 if intro else 1
-            self.playing_steps = self.playable_steps(self.current)
-            self.state = State.PLAYING
-            try:
-                self.player.play(self.current.events, self.current.playback, intro,
-                                 self.playing_steps)
-            except Exception as error:
-                self._on_finished(error)
-                return
-            self.changed.emit()
+            self._play(self.current.events, self.current.playback, intro,
+                       self.playable_steps(self.current))
+
+    def _play(self, events: list[Event], playback: Playback, intro: Profile | None = None,
+              steps: list[tuple[Profile, int]] = ()) -> None:
+        self.starting_name = intro.name if intro else ""
+        self.cycle = 0 if intro else 1
+        self.playback, self.playing_steps = playback, steps
+        self.state = State.PLAYING
+        try:
+            self.player.play(events, playback, intro, steps)
+        except Exception as error:
+            self._on_finished(error)
+            return
+        self.changed.emit()
 
     def _on_cycle(self) -> None:
         self._cycle_queued = False
@@ -553,6 +741,13 @@ class Controller(QObject):
 
     def _on_finished(self, error: Exception | None) -> None:
         self.player.wait(1)  # on_finish roda um instante antes de a thread acabar
+        if self._section is not None:
+            if self._turn_due and error is None:
+                self._begin_turn()
+            else:
+                self._end_section(error=error)
+            return
+        self.from_editor = False
         self.state = State.IDLE
         if error is not None:
             self.notice.emit(f"A repetição parou por causa de um erro: {error}", True)
@@ -562,10 +757,12 @@ class Controller(QObject):
         """Parada de emergência."""
         if self.state is State.COUNTDOWN:
             self._cancel_countdown()
+        elif self.recording_section:
+            self._end_section()
         elif self.state is State.RECORDING:
             self._finish_recording(drop_last_click=False)
         elif self.state is State.PLAYING:
-            self.player.stop()
+            self._stop_player()
 
     # Perfis
 

@@ -130,6 +130,10 @@ class Player:
     def stop(self) -> None:
         self._cancel.set()
 
+    def press(self, event: Event) -> None:
+        """Repete no sistema uma tecla ou um botão que a pessoa está segurando, sem mexer no cursor."""
+        self._output.send(event, relative=True)
+
     def wait(self, timeout=None) -> None:
         with self._lock:
             thread = self._thread

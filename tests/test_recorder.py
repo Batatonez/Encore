@@ -468,6 +468,7 @@ def test_capture_problem_is_shown_even_when_nothing_was_recorded():
     app.hub.stop_motion.return_value = "Os atalhos pararam"
     app.recorder.stop.return_value = []
     app._target.events = []
+    app._stop_capture = lambda drop: Controller._stop_capture(app, drop)
     Controller._finish_recording(app, False)
     assert app.notice.emit.call_args.args == ("Os atalhos pararam", True)
 

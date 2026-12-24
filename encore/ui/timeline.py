@@ -85,6 +85,7 @@ class TimelineView(QWidget):
     moved = Signal(int, float)
     resized = Signal(int, float)
     erased = Signal()
+    marked = Signal()
 
     def __init__(self):
         super().__init__()
@@ -104,6 +105,9 @@ class TimelineView(QWidget):
         self._mouse_x = 0.0
         self._preview: tuple[float, float] | None = None  # início e duração enquanto arrasta
         self._hot: tuple[Action, bool] | None = None
+        # Ponto (início igual ao fim) ou trecho marcado na régua, e a ponta parada enquanto se marca.
+        self.mark: tuple[float, float] | None = None
+        self._anchor: float | None = None
         self._ring = False
         self._replaced = False  # os blocos mudaram durante o clique que está chegando
         self._pixmaps = {}
@@ -140,7 +144,7 @@ class TimelineView(QWidget):
         self._replaced = True
         QTimer.singleShot(0, self, lambda: setattr(self, "_replaced", False))
         self._timeline, self._actions = timeline, timeline.actions
-        self._hot = None
+        self._hot = self.mark = None
         self._selected = set()
         lanes: list[list[list]] = [[] for _ in _TRACKS]  # em cada fileira: fim, inícios, ações
         waits: list[Action] = []
@@ -174,10 +178,19 @@ class TimelineView(QWidget):
 
     def select(self, rows: list[int]) -> None:
         self._selected = set(rows)
+        if rows:
+            self.mark = None
         if self._drag is None and len(rows) == 1:
             action = self._actions[rows[0]]
             if action.end < self._left or action.start > self._left + self._span():
                 self._set_view(action.start - self._span() / 4, self._zoom)
+        self.update()
+
+    def set_mark(self, start: float, end: float) -> None:
+        self.mark = start, end
+        self.marked.emit()
+        if end < self._left or start > self._left + self._span():
+            self._set_view(start - self._span() / 4, self._zoom)
         self.update()
 
     def commit(self) -> None:
@@ -194,7 +207,7 @@ class TimelineView(QWidget):
     def cancel(self) -> None:
         if self._grabbed is not None:
             self.unsetCursor()
-        self._drag = self._preview = self._grabbed = None
+        self._drag = self._preview = self._grabbed = self._anchor = None
         self._edge_timer.stop()
         self.update()
 
@@ -284,6 +297,11 @@ class TimelineView(QWidget):
                 painter.fillRect(QRectF(self._x(wait.start), _RULER, wait.seconds * self._zoom,
                                         _LANES), QColor(style.BORDER))
         self._paint_ruler(painter, bottom)
+        if self.mark is not None:
+            start, end = map(self._x, self.mark)
+            fill = QColor(style.ACCENT)
+            fill.setAlpha(36)
+            painter.fillRect(QRectF(QPointF(start, 0), QPointF(end, bottom)), fill)
         chosen = []
         for row in range(len(self._rows)):
             chosen += self._paint_row(painter, row, right)
@@ -291,6 +309,9 @@ class TimelineView(QWidget):
             chosen = [self._actions[id] for id in self._selected if id in self._row_of]
         for action in chosen:
             self._paint_block(painter, action, True)
+        for t in set(self.mark or ()):
+            painter.fillRect(QRectF(self._x(t) - 1, 0, 2, bottom), QColor(style.ACCENT))
+            painter.fillRect(QRectF(self._x(t) - 4, 0, 8, 8), QColor(style.ACCENT))  # alça na régua
         painter.restore()
         painter.setPen(QColor(style.LINE))
         for _, first, _ in self._tracks[1:]:
@@ -458,6 +479,26 @@ class TimelineView(QWidget):
                 return self._waits[1][index], False
         return best
 
+    def _on_ruler(self, position: QPointF) -> bool:
+        return bool(self._actions) and position.y() < _RULER and (
+            _LEFT - 4 <= position.x() <= _LEFT + self._width())
+
+    def _mark_edge(self, x: float) -> int | None:
+        """A ponta do trecho marcado que está sob o mouse: 0 é o início e 1 o fim."""
+        if self.mark is None or self.mark[0] == self.mark[1]:
+            return None
+        away = [abs(self._x(t) - x) for t in self.mark]
+        nearest = away.index(min(away))
+        return nearest if away[nearest] <= 6 else None
+
+    def _mark_to(self, x: float) -> None:
+        t = max(0.0, min(round(self._time(x), 2), self._timeline.events[-1].t))
+        if self._anchor is None:
+            self._anchor = t
+        self.mark = min(self._anchor, t), max(self._anchor, t)
+        self.marked.emit()
+        self.update()
+
     def _begin(self, action: Action, edge: bool, x: float | None) -> None:
         low, high = self._timeline.limits(action.id)
         self._drag, self._grabbed = (action, edge, low, high), x
@@ -482,6 +523,15 @@ class TimelineView(QWidget):
         self.commit()
         if self._replaced:
             return  # este clique confirmou outra edição, e o que estava sob o mouse mudou
+        if self._on_ruler(event.position()):
+            x = event.position().x()
+            edge = self._mark_edge(x)
+            self._mouse_x = self._grabbed = x
+            if edge is None:
+                self._mark_to(x)
+            else:
+                self._anchor = self.mark[1 - edge]
+            return
         hit = self._hit(event.position())
         if event.position().y() < _RULER or event.position().x() < _LEFT:
             return
@@ -492,6 +542,12 @@ class TimelineView(QWidget):
             self._begin(*hit, self._mouse_x)
 
     def _hover(self, position: QPointF) -> None:
+        if self._on_ruler(position):
+            self._hot = None
+            self.setCursor(Qt.CursorShape.PointingHandCursor if self._mark_edge(position.x()) is None
+                           else Qt.CursorShape.SizeHorCursor)
+            self.update()
+            return
         hot = self._hit(position)
         self._hot = None if hot is None or hot[0].kind == "wait" else hot
         self.setCursor(Qt.CursorShape.ArrowCursor if self._hot is None else
@@ -508,12 +564,20 @@ class TimelineView(QWidget):
             self.cancel()  # a soltura foi parar em outra janela
             return
         self._mouse_x = x
+        if self._anchor is not None:
+            if abs(x - self._grabbed) >= 4 or self.mark[0] != self.mark[1]:
+                self._mark_to(x)
+            self._scroll_past_the_edge(x)
+            return
         if self._preview is None:
             if abs(x - self._grabbed) < 4:
                 return  # a mão tremeu no clique
             self.setCursor(Qt.CursorShape.SizeHorCursor if self._drag[1]
                            else Qt.CursorShape.ClosedHandCursor)
         self._preview_change((x - self._grabbed) / self._zoom)
+        self._scroll_past_the_edge(x)
+
+    def _scroll_past_the_edge(self, x: float) -> None:
         outside = x < _LEFT or x > _LEFT + self._width()
         if outside != self._edge_timer.isActive():
             self._edge_timer.start() if outside else self._edge_timer.stop()
@@ -523,6 +587,10 @@ class TimelineView(QWidget):
         over = min(0.0, self._mouse_x - _LEFT) or max(0.0, self._mouse_x - _LEFT - self._width())
         before = self._left
         step = max(-24.0, min(over / 2, 24.0)) / self._zoom
+        if self._anchor is not None:
+            self._set_view(before + step, self._zoom)
+            self._mark_to(self._mouse_x)
+            return
         self._length = min(max(self._length, self._left + step + self._span()), _LAST_SECOND * 1.1)
         self._set_view(self._left + step, self._zoom)
         self._grabbed -= (self._left - before) * self._zoom
@@ -535,7 +603,7 @@ class TimelineView(QWidget):
 
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y() or event.angleDelta().x()
-        if self._drag is not None or not delta:
+        if self._drag is not None or self._anchor is not None or not delta:
             return
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self._zoom_by(1.25 ** (delta / 120), event.position().x())
@@ -547,7 +615,10 @@ class TimelineView(QWidget):
             self.cancel()
         if event.type() == QEvent.Type.ToolTip:
             hit = self._hit(QPointF(event.pos())) if self._drag is None else None
-            if hit is None:
+            if self._on_ruler(QPointF(event.pos())) and self._anchor is None:
+                QToolTip.showText(event.globalPos(), tip(
+                    "Clique para escolher um ponto. Arraste para marcar um trecho"), self)
+            elif hit is None:
                 QToolTip.hideText()
             else:
                 _, text, detail = describe(hit[0])
