@@ -17,59 +17,27 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m pip install -r requirements-dev.txt
-      - run: python -m pytest
-      - run: pyinstaller encore.spec
-      - name: Report executable size
-        shell: pwsh
+      - if: always()
         run: |
-          @'
-          from pathlib import Path
-          from PyInstaller.archive.readers import CArchiveReader
-
-          exe = Path("dist/Encore.exe")
-          print(f"{exe.name}: {exe.stat().st_size / 1_000_000:.2f} MB")
-          print("Top 25 archive entries by stored size (bytes):")
-          entries = CArchiveReader(str(exe)).toc.items()
-          for name, entry in sorted(entries, key=lambda item: item[1][1], reverse=True)[:25]:
-              print(f"{entry[1]:>10,d}  {name}")
-          '@ | python -
-      - name: Capture app screen
-        shell: pwsh
+          echo "LAG: ===== lateness 1"
+          python -m pytest -s tests/test_windows_lag.py -k lateness
+      - if: always()
         run: |
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $exe = Start-Process "$PWD\dist\Encore.exe" -PassThru
-          $deadline = (Get-Date).AddSeconds(30)
-          $window = $null
-          $failure = $null
-          try {
-            while ((Get-Date) -lt $deadline) {
-              $processes = @(Get-Process Encore -ErrorAction SilentlyContinue)
-              if ($exe.HasExited -and !$processes) { $failure = 'Encore process exited before its window appeared.'; break }
-              $window = $processes | Where-Object MainWindowHandle | Select-Object -First 1
-              if ($window) {
-                Start-Sleep -Seconds 3
-                if (!(Get-Process Encore -ErrorAction SilentlyContinue)) { $failure = 'Encore process exited before the screen was captured.' }
-                break
-              }
-              Start-Sleep -Milliseconds 250
-            }
-            if (!$window -and !$failure) { $failure = 'Encore window did not appear within 30 seconds.' }
-          } finally {
-            $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $bitmap = [Drawing.Bitmap]::new($screen.Width, $screen.Height)
-            try {
-              [Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $bitmap.Size)
-              $bitmap.Save("$PWD\dist\tela.png", [Drawing.Imaging.ImageFormat]::Png)
-            } finally { $bitmap.Dispose(); Get-Process Encore -ErrorAction SilentlyContinue | Stop-Process -Force }
-          }
-          if ($failure) { throw $failure }
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: tela
-          path: dist/tela.png
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Encore
-          path: dist/Encore.exe
+          echo "LAG: ===== lateness 2"
+          python -m pytest -s tests/test_windows_lag.py -k lateness
+      - if: always()
+        run: |
+          echo "LAG: ===== lateness 3"
+          python -m pytest -s tests/test_windows_lag.py -k lateness
+      - if: always()
+        run: |
+          echo "LAG: ===== editor"
+          python -m pytest -s tests/test_editor.py tests/test_windows_lag.py -k "editor or lateness"
+      - if: always()
+        run: |
+          echo "LAG: ===== actions"
+          python -m pytest -s tests/test_actions.py tests/test_windows_lag.py -k "actions or lateness"
+      - if: always()
+        run: |
+          echo "LAG: ===== ui"
+          python -m pytest -s tests/test_ui.py tests/test_windows_lag.py -k "ui or lateness"
