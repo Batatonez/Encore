@@ -2,14 +2,14 @@ import random
 import time
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QColor, QWheelEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QColor, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from encore.ui import style
 from test_actions import check, click, key, tap, turn
-from test_editor import MACRO, editor  # noqa: F401 (fixture)
+from test_editor import MACRO, editor, retype  # noqa: F401 (fixture)
 from test_ui import app, control, window  # noqa: F401 (fixtures)
 
 LEFT = Qt.MouseButton.LeftButton
@@ -36,6 +36,7 @@ def spot(view, id, edge=False):
 
 
 def drag(view, start, pixels):
+    QTest.qWait(1)  # um clique no mesmo instante de uma edição só a confirma
     QTest.mousePress(view, LEFT, pos=start)
     QTest.mouseMove(view, start + QPoint(pixels // 2, 0))
     QTest.mouseMove(view, start + QPoint(pixels, 0))
@@ -135,6 +136,79 @@ def test_playing_applies_the_drag_in_progress(editor, control):  # noqa: F811
     control.toggle_play()
     assert control.player.playing is control.current.events is not HOLD
     assert view._drag is None
+
+
+def test_click_that_confirms_the_typed_time_does_not_drag(editor, control):  # noqa: F811
+    view = load(editor, [*tap(0, "a"), *tap(3.1, "b"), *tap(6.2, "c")])
+    start = spot(view, ids(editor, "key")[1])
+    retype(editor, 1, "0,1")
+    QTest.mousePress(view, LEFT, pos=start)
+    QTest.mouseMove(view, start + QPoint(60, 0))
+    QTest.mouseRelease(view, LEFT, pos=start + QPoint(60, 0))
+    assert [e.t for e in control.current.events] == pytest.approx([0, 0.1, 0.2, 0.3, 3.3, 3.4])
+    assert len(editor._undo) == 1
+
+
+@pytest.mark.parametrize("where", ["timeline", "list"])
+def test_click_with_an_arrow_held_only_confirms(editor, control, where):  # noqa: F811
+    view = load(editor, [*tap(0, "a"), *tap(0.15, "b"), *tap(0.3, "c")])
+    editor.list.setCurrentIndex(editor.model.index(0))
+    view.setFocus()
+    for _ in range(5):
+        QTest.keyPress(view, Qt.Key.Key_Right)
+    if where == "timeline":
+        QTest.mouseClick(view, LEFT, pos=spot(view, 1))
+    else:
+        editor.list.setFocus()
+        QTest.mouseClick(editor.list.viewport(), LEFT, pos=editor.list.visualRect(
+            editor.model.index(0)).center())
+    assert [e.key for e in control.current.events] == ["b", "b", "c", "c", "a", "a"]
+    assert [editor._timeline.actions[i].name for i in editor.list.selected_rows()] == ["a"]
+    QTest.qWait(20)
+    QTest.mouseClick(view, LEFT, pos=spot(view, 0))  # o próximo já vale
+    assert editor.list.selected_rows() == [0]
+
+
+def test_deleting_the_profile_during_a_drag_does_not_save_it_again(editor, control):  # noqa: F811
+    view = load(editor, HOLD)
+    deleted = control.current
+    start = spot(view, ids(editor, "button")[0])
+    QTest.mousePress(view, LEFT, pos=start)
+    QTest.mouseMove(view, start + QPoint(40, 0))
+    control.confirm = lambda *question: True
+    control.delete_profile()
+    QTest.mouseRelease(view, LEFT, pos=start + QPoint(40, 0))
+    QTest.qWait(500)
+    assert deleted.id in control.store.deleted and deleted.id not in control.store.saved
+    assert deleted.events is HOLD and control._unsaved == {}
+
+
+def test_removed_profile_refuses_an_edit(editor, control):  # noqa: F811
+    load(editor, HOLD)
+    control.profiles.remove(control.current)
+    editor._move(ids(editor, "button")[0], 8)
+    assert editor._profile.events is HOLD and control._unsaved == {}
+
+
+@pytest.mark.parametrize("lost", [QEvent.Type.UngrabMouse, QEvent.Type.Hide, "focus", "released"])
+def test_losing_the_mouse_gives_up_the_drag(editor, control, lost):  # noqa: F811
+    view = load(editor, HOLD)
+    start = spot(view, ids(editor, "button")[0])
+    QTest.mousePress(view, LEFT, pos=start)
+    QTest.mouseMove(view, QPoint(view.width() + 30, start.y()))
+    assert view._edge_timer.isActive()
+    if lost == "focus":
+        editor.list.setFocus()
+    elif lost == "released":
+        position = QPointF(start)
+        QApplication.sendEvent(view, QMouseEvent(
+            QEvent.Type.MouseMove, position, view.mapToGlobal(position), Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    else:
+        QApplication.sendEvent(view, QEvent(lost))
+    assert view._drag is None and view._preview is None and not view._edge_timer.isActive()
+    assert view.cursor().shape() == Qt.CursorShape.ArrowCursor
+    assert control.current.events is HOLD
 
 
 def test_keyboard_edits_in_one_undo_step(editor, control):  # noqa: F811

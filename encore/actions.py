@@ -1,12 +1,14 @@
 """Eventos agrupados em ações que uma pessoa reconhece, e as edições de volta para eventos."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from operator import attrgetter
 
 from .model import Event
 
 # Meio segundo parado já se nota; menos que isso é só o ritmo normal entre cliques e teclas.
 # O mesmo limite separa apertar de segurar.
 PAUSE_SECONDS = 0.5
+_REST = attrgetter(*(field.name for field in fields(Event) if field.name != "t"))
 SHORTEST_SECONDS = 0.05  # um aperto mais curto que isto o jogo pode nem ver
 _DRAG_PIXELS = 8  # menos que isso é a mão tremendo no clique
 _LOCKED_SECONDS = 0.05  # até aqui após um giro, o player clica sem reposicionar o cursor
@@ -81,13 +83,16 @@ class Timeline:
                         owner[index] = held[control].id
                     continue
             t = event.t
+            following = events[index + 1] if index + 1 < len(events) else event
+            if (kind == "relative" and not event.dx and not event.dy and following.t == t
+                    and following.kind in ("button", "scroll")):
+                continue  # só marca que o clique seguinte tem o cursor preso, e fica com ele
             if t - now >= PAUSE_SECONDS:
                 pause(index, control if not event.pressed else None)
             previous, now = index, t
 
             if kind == "move" or kind == "relative":
                 if kind == "move":
-                    following = events[index + 1] if index + 1 < len(events) else event
                     if (following.kind in ("button", "scroll") and following.t == t
                             and following.x == event.x and following.y == event.y):
                         continue  # posiciona o clique seguinte, que fica com ele
@@ -123,7 +128,7 @@ class Timeline:
                         action.kind = "drag"
                     button = next((held[c] for c in reversed(held) if c[0] == "button"), None)
             owner[index] = action.id
-            if kind != "key" and index and owner[index - 1] == -1 and events[index - 1].kind == "move":
+            if kind != "key" and index and owner[index - 1] == -1 and events[index - 1].kind in ("move", "relative"):
                 owner[index - 1] = action.id
 
         if events:
@@ -225,19 +230,18 @@ class Timeline:
                  end: float, followed: int = -1) -> tuple["Timeline", int]:
         """Monta o macro com os tempos novos (None tira o evento). O clique não muda de lugar."""
         # Logo após um giro o player clica onde o cursor estiver. Guarda os cliques que já
-        # eram assim: quanto tempo depois, de qual giro e qual a última posição conhecida.
-        near: dict[int, tuple[float, int, tuple[int, int] | None]] = {}
+        # eram assim: quanto tempo depois do giro e qual a última posição conhecida.
+        near: dict[int, tuple[float, tuple[int, int] | None]] = {}
         turned = position = None
-        turn = -1
         for index, event in enumerate(events):
             kind = event.kind
             if kind == "relative":
-                turned, turn = event.t, owner[index]
+                turned = event.t
             elif kind == "move":
                 turned, position = None, (event.x, event.y)
             elif kind == "button" or kind == "scroll":
                 if turned is not None and event.t - turned < _NEAR_SECONDS:
-                    near[index] = event.t - turned, turn, position
+                    near[index] = event.t - turned, position
                 position = (event.x, event.y)
 
         result: list[Event] = []
@@ -248,20 +252,28 @@ class Timeline:
             event, t = events[index], times[index]
             kind = event.kind
             if t != event.t:
-                event = Event(t, kind, event.x, event.y, event.button, event.pressed,
-                              event.dx, event.dy, event.key)
+                event = Event(t, *_REST(event))
             if kind == "relative":
-                turned, turn = t, owner[index]
+                turned = t
             elif kind == "move":
                 turned, position = None, (event.x, event.y)
             elif kind == "button" or kind == "scroll":
-                if turned is not None and t - turned < _NEAR_SECONDS:
-                    gap, *before = near.get(index, (0, None, None))
-                    if before != [turn, position] or (
-                            gap >= _LOCKED_SECONDS and t - turned < max(gap - 1e-6, _LOCKED_SECONDS)):
-                        # Em alguma velocidade o player deixaria de levar o cursor ao lugar.
-                        result.append(Event(t, "move", event.x, event.y))
-                        turned = None
+                gap, before = near.get(index, (float("inf"), None))
+                now = t - turned if turned is not None else float("inf")
+                if getattr(event, "locked", None) is not None:
+                    pass  # o próprio clique diz se o cursor estava preso
+                elif gap < _LOCKED_SECONDS and before == position:
+                    if now >= _LOCKED_SECONDS:
+                        # O giro se afastou: um giro vazio mantém o clique onde o cursor está.
+                        result.append(Event(t, "relative"))
+                        turned = t
+                elif now < _NEAR_SECONDS and (
+                        before != position or now < max(gap - 1e-6, _LOCKED_SECONDS)):
+                    # Em alguma velocidade o player deixaria de levar o cursor ao lugar.
+                    if result and result[-1] == Event(t, "relative"):
+                        result.pop()
+                    result.append(Event(t, "move", event.x, event.y))
+                    turned = None
                 position = (event.x, event.y)
             if index == followed:
                 found = len(result)

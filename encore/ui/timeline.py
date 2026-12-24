@@ -105,6 +105,7 @@ class TimelineView(QWidget):
         self._preview: tuple[float, float] | None = None  # início e duração enquanto arrasta
         self._hot: tuple[Action, bool] | None = None
         self._ring = False
+        self._replaced = False  # os blocos mudaram durante o clique que está chegando
         self._pixmaps = {}
 
         self.setFixedHeight(_RULER + _LANES + _BAR)
@@ -136,6 +137,8 @@ class TimelineView(QWidget):
 
     def show_timeline(self, timeline: Timeline, fresh: bool = False) -> None:
         self.cancel()
+        self._replaced = True
+        QTimer.singleShot(0, self, lambda: setattr(self, "_replaced", False))
         self._timeline, self._actions = timeline, timeline.actions
         self._hot = None
         self._selected = set()
@@ -189,6 +192,8 @@ class TimelineView(QWidget):
                 self.moved.emit(action.id, preview[0])
 
     def cancel(self) -> None:
+        if self._grabbed is not None:
+            self.unsetCursor()
         self._drag = self._preview = self._grabbed = None
         self._edge_timer.stop()
         self.update()
@@ -475,6 +480,8 @@ class TimelineView(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         self.commit()
+        if self._replaced:
+            return  # este clique confirmou outra edição, e o que estava sob o mouse mudou
         hit = self._hit(event.position())
         if event.position().y() < _RULER or event.position().x() < _LEFT:
             return
@@ -496,6 +503,9 @@ class TimelineView(QWidget):
         x = event.position().x()
         if self._grabbed is None:
             self._hover(event.position())
+            return
+        if not event.buttons() & Qt.MouseButton.LeftButton:
+            self.cancel()  # a soltura foi parar em outra janela
             return
         self._mouse_x = x
         if self._preview is None:
@@ -533,6 +543,8 @@ class TimelineView(QWidget):
             self._set_view(self._left - delta * 0.6 / self._zoom, self._zoom)
 
     def event(self, event) -> bool:
+        if event.type() in (QEvent.Type.UngrabMouse, QEvent.Type.Hide) and self._grabbed is not None:
+            self.cancel()
         if event.type() == QEvent.Type.ToolTip:
             hit = self._hit(QPointF(event.pos())) if self._drag is None else None
             if hit is None:
@@ -602,7 +614,8 @@ class TimelineView(QWidget):
         super().focusInEvent(event)
 
     def focusOutEvent(self, event) -> None:
-        self.commit()
+        # Perder o foco com o botão apertado é perder o mouse para outra janela.
+        self.cancel() if self._grabbed is not None else self.commit()
         super().focusOutEvent(event)
 
     def changeEvent(self, event) -> None:

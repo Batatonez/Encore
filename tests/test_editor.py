@@ -158,6 +158,17 @@ def test_duration_of_a_hold_is_changed_in_the_row(editor, control):  # noqa: F81
     assert control.current.events is events
 
 
+def test_undo_selects_the_action_that_was_edited(editor, control):  # noqa: F811
+    editor.list.setCurrentIndex(editor.model.index(0))
+    editor._move(0, 4)
+    assert texts(editor)[editor.list.selected_rows()[0]].startswith("Tecla W")
+    editor.undo()
+    assert editor.list.selected_rows() == [0]
+    settle()
+    QTest.keyClick(editor.list, Qt.Key.Key_Delete)
+    assert control.current.events[:4] == MACRO[2:]
+
+
 def test_opening_the_field_without_typing_changes_nothing(editor, control):  # noqa: F811
     click_on(editor, 1, _field_rect)
     editor.commit()
@@ -252,6 +263,12 @@ def test_new_profile_from_the_bar_leaves_the_editor(editor, window, control):  #
     window._new_profile()
     assert window.pages.currentIndex() == 0 and window.tab_bar.isVisible()
     assert control.current.name == "Macro 1"
+
+
+def test_long_text_does_not_widen_the_editor(editor):  # noqa: F811
+    editor.caption.setText("largura " * 60)
+    settle()
+    assert editor.timeline.width() <= editor.width()
 
 
 def test_names():

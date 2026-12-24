@@ -345,6 +345,47 @@ def test_locked_click_moved_to_another_turn_goes_to_its_place():
     assert after.events[press - 1] == Event(after.events[press].t, "move", x=50, y=10)
 
 
+@pytest.mark.parametrize("edit", [
+    lambda timeline: timeline.moved(row(timeline, "turn"), 0.9)[0],
+    lambda timeline: timeline.without([row(timeline, "turn")]),
+])
+def test_click_stays_locked_when_the_turn_before_it_moves_away(edit):
+    timeline = Timeline([move(0, 120), turn(1), *click(1.02, x=900)])
+    after = edit(timeline)
+    sent = []
+
+    class Output:
+        def send(self, event, relative=False):
+            sent.append((event.kind, event.x, event.dx, relative))
+
+    player = Player(Output())
+    player.play(after.events, Playback(speed=1))
+    player.wait(5)
+    press = sent.index(("button", 900, 0, True))  # como antes: sem levar o cursor
+    assert ("move", 900, 0, False) not in sent[:press]
+    assert [a.kind for a in after.actions if a.kind != "wait"] == [
+        "move", *["turn"] * any(e.dx for e in after.events), "button"]
+    # A marca anda com o clique e não se acumula.
+    for start in (2, 3, 1.5):
+        after, _ = after.moved(row(after, "button"), start)
+        assert sum(e.kind == "relative" and not e.dx for e in after.events) == 1
+
+
+def places(events):
+    """Última posição conhecida antes de cada clique, sem contar a que só o prepara.
+
+    São duas quando a soltura escrita pela edição repete o x do último clique."""
+    found, position = {}, None
+    for index, event in enumerate(events):
+        if event.kind in ("button", "scroll"):
+            found.setdefault(event.x, []).append(position)
+        if event.kind in ("move", "button", "scroll"):
+            following = events[index + 1] if index + 1 < len(events) else event
+            if event.kind != "move" or (following.t, following.x) != (event.t, event.x):
+                position = event.x, event.y
+    return found
+
+
 def landings(events):
     """Por clique e velocidade: se o player clicaria onde o cursor está, e que lugar é esse."""
     found, turned, position = set(), None, None
@@ -404,9 +445,12 @@ def test_random_drags_change_one_action_and_break_nothing():
             else:
                 assert others(after, None) == others(timeline, None)
             still = [e for e, owner in zip(timeline.events, timeline._owner)
-                     if owner != line and e.kind != "wait"]
+                     if owner != line and (e.kind != "relative" or e.dx) and e.kind != "wait"]
             assert not set(still) - set(after.events)
-            assert (sorted(e.dx for e in after.events if e.kind == "relative")
+            stayed, known = landings(after.events), places(after.events)
+            assert all(landing in stayed or known[landing[0]] != [landing[2]]
+                       for landing in landings(timeline.events) if landing[1] == 0.5)
+            assert (sorted(e.dx for e in after.events if e.dx)
                     == sorted(e.dx for e in events if e.kind == "relative"))
             # O player solta no fim, onde o cursor estiver, o botão que o macro não solta.
             last = next((e for e in reversed(timeline.events)

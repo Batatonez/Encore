@@ -307,6 +307,7 @@ class Editor(QWidget):
         self.title = label("Ações do macro")
         self.title.setFont(style.font(weight=QFont.Weight.Medium))
         self.caption = label(role="muted", size=12)
+        self.caption.setWordWrap(True)  # com letra grande, o texto não pode alargar o editor
 
         self.model = ActionModel(self)
         self.list = ActionList()
@@ -316,8 +317,8 @@ class Editor(QWidget):
         self.list.setMinimumHeight(3 * ROW_HEIGHT)
         self.timeline = TimelineView()
         self.timeline.picked.connect(self._pick)
-        self.timeline.moved.connect(lambda row, start: self._change(*self._timeline.moved(row, start)))
-        self.timeline.resized.connect(lambda row, seconds: self._change(*self._timeline.resized(row, seconds)))
+        self.timeline.moved.connect(self._move)
+        self.timeline.resized.connect(self._resize)
         self.timeline.erased.connect(self._erase_selected)
         controller.about_to_play.connect(self.commit)
         self.list.selectionModel().selectionChanged.connect(self._selection_changed)
@@ -373,6 +374,7 @@ class Editor(QWidget):
         """Fecha se o perfil na tela, ou o macro dele, já não é o que está aberto aqui."""
         if self._profile is not None and (self.controller.current is not self._profile
                                           or self._profile.events is not self._events):
+            self.timeline.cancel()
             self.close_profile()
 
     def commit(self) -> None:
@@ -406,37 +408,52 @@ class Editor(QWidget):
             self._erase(rows)
 
     def _erase(self, rows: list[int]) -> None:
-        self._change(self._timeline.without(rows), min(rows))
+        self._change(self._timeline.without(rows), min(rows), min(rows))
+
+    def _move(self, row: int, start: float) -> None:
+        self._change(*self._timeline.moved(row, start), row)
+        self._ignore_click()
+
+    def _resize(self, row: int, seconds: float) -> None:
+        self._change(*self._timeline.resized(row, seconds), row)
+        self._ignore_click()
+
+    def _ignore_click(self) -> None:
+        """O clique que confirmou uma edição encontraria outra linha no lugar da que se vê."""
+        self.list.shifted = True
+        QTimer.singleShot(0, self, lambda: setattr(self.list, "shifted", False))
 
     def _retime(self, row: int, seconds: float) -> None:
         def layout():
             return [a.kind for a in self._timeline.actions], self.list.verticalScrollBar().value()
 
         before = layout()
+        edited = row
         waiting = self._timeline.actions[row].kind == "wait"
         if waiting:
             timeline = self._timeline.with_wait(row, seconds)
         else:
             timeline, row = self._timeline.resized(row, seconds)
-        self._change(timeline, row)
+        self._change(timeline, row, edited)
         if layout() != before:
             if waiting:
                 self.list.clearSelection()  # a espera sumiu: Delete não pode cair na vizinha
-            self.list.shifted = True
-            QTimer.singleShot(0, lambda: setattr(self.list, "shifted", False))
+            self._ignore_click()
         if not waiting and timeline.actions[row].seconds < seconds - 0.05:
             self.controller.notice.emit(
                 "A duração parou onde a mesma tecla ou o mesmo botão é apertado de novo", False)
 
-    def _change(self, timeline: Timeline, row: int) -> None:
-        if self._profile.events is not self._events:
-            return  # uma gravação trocou o macro
+    def _change(self, timeline: Timeline, row: int, before: int) -> None:
+        """row é a linha da ação depois da edição; before, a de antes, que o desfazer escolhe."""
+        if self._profile.events is not self._events or not any(
+                profile is self._profile for profile in self.controller.profiles):
+            return  # uma gravação trocou o macro, ou o perfil foi excluído
         if len(timeline.events) > MAX_EVENTS:  # o perfil não abriria mais
             self.controller.notice.emit(
                 "A mudança não foi feita: o macro passaria do tamanho máximo. "
                 "Apague outra ação antes", True)
             return
-        self._undo.append((self._events, row))
+        self._undo.append((self._events, before))
         while len(self._undo) > 1 and sum(len(events) for events, _ in self._undo) > _UNDO_EVENTS:
             del self._undo[0]
         self._show(timeline.events, row, timeline)
