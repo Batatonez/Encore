@@ -8,12 +8,11 @@ Memória entre sessões. Uma sessão nova lê este arquivo e o `MEMORY.md` antes
 
 ## Em andamento
 
-- v1 completa na branch `v1`, revisada e com as correções integradas. Falta o usuário testar no PC dele e o merge na `main`.
-<!-- Trabalho sem commit ou worker que não terminou: o que falta e o que precisa ser refeito. -->
+- v1 na branch `v1` (a4c1d78, execução 51511218350, 468 testes no Windows), com repetição nova, linha do tempo, sequência de perfis, Desfazer gravação e ícone. Entregue ao usuário para testar. Falta o merge na `main`, só depois de ele aprovar.
 
 ## Próximo passo
 
-- Usuário testar no Roblox: opção "Ao iniciar", clique e câmera no shift lock (tudo na `v1`; macros com câmera precisam ser regravados); depois, merge da `v1` na `main`.
+- Ouvir o teste do usuário no Roblox: o personagem para no mesmo lugar? O ícone aparece na barra? Pedir para regravar os macros.
 
 ## Pendências
 
@@ -21,6 +20,9 @@ Memória entre sessões. Uma sessão nova lê este arquivo e o `MEMORY.md` antes
 - O build no GitHub Actions testa entrada real e abre o exe no Windows. Só no PC do usuário: jogos, touchpad, escala 125%/150%, vários monitores, AltGr.
 - Num container Linux novo, `test_ui.py` precisa das bibliotecas do Qt (libEGL, libGL, libxcb) e de `QT_QPA_PLATFORM=offscreen`. O app não roda de verdade no Linux.
 - Limitações aceitas na v1: importar arquivo enorme congela a janela durante a leitura; com janela de administrador em foco, nem macro nem atalhos funcionam se o Encore não for administrador; entrada injetada por outros programas (AutoHotkey, acesso remoto) é ignorada; a posição da janela não é lembrada.
-- Próximas funções, pedidas pelo usuário: editor de ações (bem simples) e sequência de perfis. Recusadas: seguir a janela, anti-AFK, esperar uma cor.
+- Funções recusadas pelo usuário: seguir a janela, anti-AFK, esperar uma cor.
 - App sem logo na barra de tarefas: num Windows limpo aparece certa; falta o usuário refixar o atalho e confirmar.
 - Limites conhecidos da câmera: um travamento do jogo acima de 0,25 s no meio do giro pode gravar um pedaço como posição; a ordem entre giro e clique pode variar em milissegundos se a thread de WM_INPUT atrasar.
+- Macro antigo (sem `Event.locked`) editado: em casos raros, passar um giro para antes de um clique, em duas edições seguidas, ou tocar acima de 1x, pode tirar o clique do lugar (`encore/actions.py`, `_rebuilt`). Regravar resolve.
+- Limites aceitos: Shift pode soltar alguns ms antes de uma tecla de menos de 35 ms; o botão do mouse pode durar mais que o gravado se outra ação estiver esperando.
+- A régua (`tests/test_windows_game.py`) mede a repetição num jogo falso. As linhas "gira pelo cursor" variam por defeito do próprio jogo falso.

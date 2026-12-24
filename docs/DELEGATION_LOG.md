@@ -51,7 +51,11 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 | 2026-12-24 | Revisão do editor | 3 | `gpt-6.2-sol` | ok, 4 achados |
 | 2026-12-24 | Atraso acumulado nos cliques | 3 | `gpt-6.2-sol` | ok |
 | 2026-12-24 | Auditoria de gravação e repetição | 4 | `gpt-6.3-astra` | ok, 37 achados |
-| 2026-12-24 | Ícone, versão e nome do exe | 2 | `gpt-6.2-sol`, corte do `gpt-6-luna` | em teste no Windows |
+| 2026-12-24 | Ícone, versão e nome do exe | 2 | `gpt-6.2-sol`, corte do `gpt-6-luna` | ok |
 | 2026-12-24 | Sequência de perfis | 3 | Opus | ok, ajuste após revisão do `gpt-6.2-sol` |
 | 2026-12-24 | Proteção dos arquivos e Desfazer gravação | 3 | `gpt-6.2-sol` | refeito uma vez (cache pesado) |
 | 2026-12-24 | Jogo falso no Windows | 3 | Opus | ok, reproduziu o defeito |
+| 2026-12-24 | Linha do tempo no editor | 3 | Opus | refeito uma vez (5 achados da revisão) |
+| 2026-12-24 | Revisões da linha do tempo | 3 | `gpt-6.2-sol` | ok, 9 achados |
+| 2026-12-24 | Captura e repetição novas | 4 | Opus | refeito duas vezes após revisão, pior tecla de 51 ms para menos de 2 ms |
+| 2026-12-24 | Revisões da captura e repetição | 4 | `gpt-6.3-astra` | ok, três rodadas |
