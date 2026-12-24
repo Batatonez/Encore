@@ -80,10 +80,16 @@ class Store:
         return sorted(profiles, key=lambda profile: profile.name.casefold())
 
     def save_profile(self, p: Profile) -> None:
-        self.export_profile(p, self._profile_path(p.id))
+        data = to_dict(replace(p, events=[]))
+        del data["events"]
+        _write_json(self._profile_path(p.id), data, p.events)
 
     def delete_profile(self, id: str) -> None:
-        self._profile_path(id).unlink(missing_ok=True)
+        path = self._profile_path(id)
+        for profile in self.list_profiles():
+            if profile.start_profile_id == id:
+                self.save_profile(replace(profile, start_profile_id=""))
+        path.unlink(missing_ok=True)
 
     def load_settings(self) -> Settings:
         path = self.folder / "settings.json"
@@ -106,6 +112,7 @@ class Store:
     def export_profile(self, p: Profile, path: Path) -> None:
         data = to_dict(replace(p, events=[]))
         del data["events"]
+        del data["start_profile_id"]
         _write_json(path, data, p.events)
 
     def import_profile(self, path: Path) -> Profile:
@@ -122,5 +129,6 @@ class Store:
         profile = _read_profile(data)
         profile.id = uuid4().hex
         profile.hotkey = ""
+        profile.start_profile_id = ""
         self.save_profile(profile)
         return profile

@@ -89,6 +89,7 @@ class Controller(QObject):
         self.state = State.IDLE
         self.count_left = 0
         self.cycle = 0
+        self.starting_name = ""
         self.capturing = ""
         self._cycle_queued = False
         self._asking = False
@@ -449,10 +450,13 @@ class Controller(QObject):
             self.save_pending()
             if self._stop_pending:
                 return
-            self.cycle = 1
+            intro = next((p for p in self.profiles if p.id == self.current.start_profile_id
+                          and p is not self.current and p.events), None)
+            self.starting_name = intro.name if intro else ""
+            self.cycle = 0 if intro else 1
             self.state = State.PLAYING
             try:
-                self.player.play(self.current.events, self.current.playback)
+                self.player.play(self.current.events, self.current.playback, intro)
             except Exception as error:
                 self._on_finished(error)
                 return
@@ -544,6 +548,9 @@ class Controller(QObject):
             self.notice.emit("Não foi possível excluir o perfil. Verifique a permissão da pasta", True)
             return
         self._unsaved.pop(profile.id, None)
+        for other in self.profiles:
+            if other.start_profile_id == profile.id:
+                other.start_profile_id = ""
         index = self.profiles.index(profile)
         self.profiles.remove(profile)
         near = self.profiles[min(index, len(self.profiles) - 1)].id if self.profiles else ""
@@ -587,6 +594,15 @@ class Controller(QObject):
 
     def export_filename(self) -> str:
         return re.sub(r'[<>:"/\\|?*]', "_", self.current.name) + ".json"
+
+    def set_start_profile(self, profile_id: str) -> None:
+        if self.state is not State.IDLE or self.current is None:
+            return
+        if profile_id and not any(p.id == profile_id and p is not self.current for p in self.profiles):
+            return
+        self.current.start_profile_id = profile_id
+        self._save_soon(self.current)
+        self.changed.emit()
 
     def set_playback(self, **values) -> None:
         playback: Playback = self.current.playback

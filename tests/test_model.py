@@ -98,3 +98,13 @@ def test_event_serialization_does_not_use_asdict(monkeypatch):
         "t": 1, "kind": "move", "x": 2, "y": 3, "button": "",
         "pressed": False, "dx": 0, "dy": 0, "key": "",
     }
+
+
+def test_start_profile_reference_validation():
+    profile = Profile("Macro", "1" * 32)
+    data = to_dict(profile)
+    del data["start_profile_id"]
+    assert profile_from_dict(data) == profile
+    for invalid in (None, 123, "../perfil", profile.id):
+        with pytest.raises(ValueError):
+            profile_from_dict(dict(data, start_profile_id=invalid))

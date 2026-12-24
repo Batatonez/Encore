@@ -8,14 +8,14 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PySide6.QtCore import QDeadlineTimer, QPoint, QRect, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QWidget
 
 from encore.model import Event, Playback, Profile, Settings
 from encore.ui import style
 from encore.ui.app import prepare
 from encore.ui.controller import Controller, State, format_hotkey
 from encore.ui.widgets import ConfirmDialog, format_time
-from encore.ui.window import Window
+from encore.ui.window import BAR_HEIGHT, PANEL_HEIGHT, Window
 
 CLICK = [Event(0.0, "button", x=5, y=5, button="left", pressed=True),
          Event(0.1, "button", x=5, y=5, button="left", pressed=False)]
@@ -125,9 +125,10 @@ class FakePlayer:
         self.playing = None
         self.calls = []
 
-    def play(self, events, playback):
+    def play(self, events, playback, start_profile=None):
         self.calls.append("play")
         self.playing = events
+        self.start_profile = start_profile
 
     @property
     def active(self):
@@ -475,8 +476,17 @@ def test_busy_window_locks_edits_and_takes_focus_from_buttons(window, control):
     window.play_button.setFocus()
     window.play_button.click()
     assert not window.record_button.isEnabled() and not window.pages.isEnabled()
+    assert window.start_name.palette().color(window.start_name.foregroundRole()) == style.DISABLED
+    assert abs(window.start_arrow.pixmap().toImage().pixelColor(8, 8).red()
+               - int(style.DISABLED[1:3], 16)) < 3
     assert not window.play_button.hasFocus()
     assert window.status.text() == "Repetindo" and window.figure.text() == "1 de 1"
+    control.player.finish()
+    settle()
+    assert window.start_selector.isEnabled()
+    assert window.start_name.palette().color(window.start_name.foregroundRole()) == style.SECONDARY
+    assert abs(window.start_arrow.pixmap().toImage().pixelColor(8, 8).red()
+               - int(style.MUTED[1:3], 16)) < 3
 
 
 def test_emergency_works_with_a_dialog_open(window, control):
@@ -560,9 +570,9 @@ def test_emergency_while_saving_does_not_let_the_macro_start(control):
 def test_emergency_during_play_call_still_stops(control):
     play = control.player.play
 
-    def play_and_forget_the_stop(events, playback):
+    def play_and_forget_the_stop(events, playback, start_profile):
         control.hub.press("f10")
-        play(events, playback)
+        play(events, playback, start_profile)
 
     control.player.play = play_and_forget_the_stop
     control.toggle_play()
@@ -694,7 +704,7 @@ def test_panel_fits_a_short_screen(window, monkeypatch):
     monkeypatch.undo()
     window._settle()
     settle()
-    assert window.height() == 468
+    assert window.height() == BAR_HEIGHT + PANEL_HEIGHT
 
 
 def test_import_runs_without_the_hook_and_restores_it(control):
@@ -749,3 +759,77 @@ def test_formatting():
     assert format_hotkey("vk:97") == "Num 1"
     assert format_time(14.37, tenths=True) == "0:14,3"
     assert format_time(3725) == "1:02:05"
+
+
+def test_start_selector_keyboard_on_short_screen(window, control, monkeypatch):
+    monkeypatch.setattr(window, "_screen_area", lambda: QRect(0, 0, 853, 350))
+    window.set_expanded(True)
+    QTest.qWait(250)
+    window.name_edit.setFocus()
+    for _ in range(24):
+        if window.start_selector.hasFocus():
+            break
+        QTest.keyClick(window.focusWidget(), Qt.Key.Key_Tab)
+    assert window.start_selector.hasFocus()
+    scroll = window.detail_stack.widget(0)
+    position = window.start_selector.mapTo(scroll.viewport(), QPoint())
+    assert scroll.viewport().rect().contains(QRect(position, window.start_selector.size()))
+
+    def pick_profile():
+        menu = window.findChild(QMenu)
+        assert [action.text() for action in menu.actions()] == ["Nada", "Pedidos"]
+        QTest.keyClick(menu, Qt.Key.Key_Down)
+        QTest.keyClick(menu, Qt.Key.Key_Down)
+        QTest.keyClick(menu, Qt.Key.Key_Return)
+
+    QTimer.singleShot(25, pick_profile)
+    QTest.keyClick(window.start_selector, Qt.Key.Key_Space)
+    assert control.current.start_profile_id == control.profiles[1].id
+
+
+def test_start_selector_updates_and_duplicate_keeps_reference(window, control):
+    main, intro = control.profiles
+    control.set_start_profile(main.id)
+    assert main.start_profile_id == ""
+    control.set_start_profile(intro.id)
+    assert window.start_selector.accessibleName() == f"Ao iniciar: {intro.name}"
+    control.select(intro.id)
+    assert window.start_name.text() == "Nada"
+    control.select(main.id)
+    assert window.start_name.text() == intro.name
+    control.duplicate_profile()
+    assert control.current.start_profile_id == intro.id
+    assert window.start_name.text() == intro.name
+    control.select(intro.id)
+    control.confirm = lambda *_: True
+    control.delete_profile()
+    assert all(not p.start_profile_id for p in control.profiles)
+    assert window.start_name.text() == "Nada"
+
+
+@pytest.mark.parametrize("shortcut", ["", "f9", "f6"])
+def test_start_profile_uses_all_play_entry_points(window, control, shortcut):
+    main, intro = control.profiles
+    control.set_start_profile(intro.id)
+    if shortcut:
+        control.hub.press(shortcut)
+        settle()
+    else:
+        window.play_button.click()
+    assert control.player.start_profile is intro
+    assert window.status.text() == "Iniciando"
+    assert window.figure.text() == intro.name
+    assert not window.start_selector.isEnabled()
+    run_in_thread(control.player.on_progress, 1)
+    settle()
+    assert window.status.text() == "Repetindo"
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_start_profile_skips_empty_or_missing_reference(control, missing):
+    intro = control.profiles[1]
+    control.current.start_profile_id = "9" * 32 if missing else intro.id
+    intro.events.clear()
+    control.toggle_play()
+    assert control.player.start_profile is None
+    assert control.cycle == 1

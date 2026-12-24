@@ -22,7 +22,7 @@ def test_default_folder(monkeypatch, tmp_path):
 def test_profiles_sorted_and_corrupt_files_preserved(tmp_path):
     store = Store(tmp_path)
     zoo = Profile("Zoo", uuid4().hex, events=[Event(0, "move", x=-10)])
-    acao = Profile("ação", uuid4().hex)
+    acao = Profile("ação", uuid4().hex, start_profile_id=zoo.id)
     for profile in (zoo, acao):
         store.save_profile(profile)
 
@@ -34,6 +34,7 @@ def test_profiles_sorted_and_corrupt_files_preserved(tmp_path):
 
     store.delete_profile(zoo.id)
     store.delete_profile(zoo.id)
+    acao.start_profile_id = ""
     assert store.list_profiles() == [acao]
     assert store.broken == [bad]
 
@@ -98,15 +99,19 @@ def test_failed_atomic_replace_preserves_previous_version(tmp_path, monkeypatch)
 def test_export_and_import_create_independent_profile(tmp_path):
     store = Store(tmp_path / "app")
     original = Profile("Olá", uuid4().hex, "ctrl+f6", events=[Event(0, "scroll", dy=1)])
+    original.start_profile_id = uuid4().hex
     path = tmp_path / "exportado.json"
     store.save_profile(original)
     store.export_profile(original, path)
-    assert json.loads(path.read_text(encoding="utf-8")) == to_dict(original)
+    exported = to_dict(original)
+    del exported["start_profile_id"]
+    assert json.loads(path.read_text(encoding="utf-8")) == exported
 
     imported = store.import_profile(path)
     assert UUID(imported.id).version == 4
     assert imported.id != original.id
     assert imported.hotkey == ""
+    assert imported.start_profile_id == ""
     assert imported.events == original.events
     assert imported.playback == original.playback
     assert imported.name == original.name
@@ -204,3 +209,13 @@ def test_import_checks_structure_before_json_loads(tmp_path, monkeypatch):
         path.write_bytes(content)
         with pytest.raises(ValueError, match="Estrutura do perfil excede o limite"):
             store.import_profile(path)
+
+
+def test_import_discards_start_reference_from_local_profile_file(tmp_path):
+    store = Store(tmp_path)
+    original = Profile("Com início", uuid4().hex, start_profile_id=uuid4().hex)
+    store.save_profile(original)
+    path = store.profiles / f"{original.id}.json"
+    assert json.loads(path.read_bytes())["start_profile_id"] == original.start_profile_id
+    imported = store.import_profile(path)
+    assert imported.start_profile_id == ""

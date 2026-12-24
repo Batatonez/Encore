@@ -7,6 +7,7 @@ O Encore grava ações do mouse e do teclado e repete a macro no Windows.
 - Gravar e repetir ações, com perfis e atalho próprio para cada perfil.
 - Ajustar a velocidade de 0,5x a 10x.
 - Repetir por quantidade, por tempo ou sem parar.
+- Em **Ao iniciar**, escolha outro perfil para rodar uma vez antes da repetição.
 - Parada de emergência e contagem antes de gravar.
 - Exportar e importar perfis.
 
