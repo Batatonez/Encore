@@ -8,7 +8,8 @@ from PySide6.QtWidgets import QApplication, QDoubleSpinBox
 from encore.actions import Action
 from encore.model import Event
 from encore.ui.controller import State
-from encore.ui.editor import _field_rect, _trash_rect, describe, key_name
+from encore.ui.editor import _field_rect, _trash_rect
+from encore.ui.timeline import describe, key_name
 from test_ui import CLICK, app, control, record, settle, window  # noqa: F401 (fixtures)
 
 LEFT = Qt.MouseButton.LeftButton
@@ -128,6 +129,33 @@ def test_wait_is_changed_in_the_row(editor, control):  # noqa: F811
     QTest.keyClick(open_field(editor), Qt.Key.Key_Escape)
     editor.undo()
     assert control.current.events == MACRO
+
+
+def test_duration_of_a_hold_is_changed_in_the_row(editor, control):  # noqa: F811
+    events = [Event(0, "key", key="vk:87", pressed=True), Event(4.6, "key", key="vk:87"),
+              *(replace(e, t=e.t + 5) for e in CLICK),
+              Event(8, "key", key="vk:87", pressed=True), Event(8.1, "key", key="vk:87")]
+    control.current.events = events
+    editor.close_profile()
+    editor.open_profile(control.current)
+
+    def field_area(rect):
+        return _field_rect(rect, "Segurar W por")
+
+    for typed, end in (("2,5", 2.5), ("30", 8)):  # a segunda para no próximo W
+        click_on(editor, 0, field_area)
+        field = open_field(editor)
+        field.selectAll()
+        QTest.keyClicks(field, typed)
+        QTest.keyClick(field, Qt.Key.Key_Return)
+        settle()
+        assert texts(editor)[0] == f"Segurar W por {end:.1f} s, aos 0:00,0".replace(".", ",")
+        assert editor.list.selected_rows() == [0]
+        assert [e.t for e in control.current.events if e.key != "vk:87"] == [5, 5.1]
+    assert "de novo" in control.notices[-1][0]
+    editor.undo()
+    editor.undo()
+    assert control.current.events is events
 
 
 def test_opening_the_field_without_typing_changes_nothing(editor, control):  # noqa: F811

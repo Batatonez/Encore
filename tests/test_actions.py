@@ -275,9 +275,155 @@ def test_random_edits_never_leave_keys_held_or_time_out_of_order():
         assert timeline.events == []
 
 
+def test_moving_an_action_moves_nothing_else():
+    timeline = Timeline([key(0, "w"), *click(1), turn(2), turn(2.1), key(3, "w", False), *tap(3.5)])
+    after, line = timeline.moved(row(timeline, "turn"), 0.2)
+    assert [(e.kind, e.t) for e in after.events] == [
+        ("key", 0), ("relative", 0.2), ("relative", pytest.approx(0.3)), ("button", 1), ("button", 1.1),
+        ("key", 3), ("key", 3.5), ("key", 3.6)]
+    assert after.actions[line].kind == "turn"
+    after, line = timeline.moved(row(timeline, "button"), 9)
+    assert (after.actions[line].kind, after.events[-1].t) == ("button", pytest.approx(9.1))
+
+
+def test_moving_the_last_action_earlier_keeps_the_cycle_length():
+    after, _ = Timeline([*tap(0), *tap(5, "q")]).moved(2, 1)
+    assert [e.t for e in after.events] == pytest.approx([0, 0.1, 1, 1.1, 5.1])
+    assert after.events[-1].kind == "wait"
+
+
+def test_same_key_stops_at_its_neighbours():
+    timeline = Timeline([key(0, "w"), key(1, "w", False), key(3, "w"), key(4, "w", False),
+                         key(7, "w"), key(8, "w", False)])
+    middle = row(timeline, "key", 1)
+    for start, expected in ((-5, 1), (6.5, 6), (2, 2)):
+        after, line = timeline.moved(middle, start)
+        check(after.events)
+        assert (after.actions[line].start, after.actions[line].seconds) == (expected, 1)
+        assert sum(a.kind == "key" for a in after.actions) == 3
+    after, line = timeline.resized(middle, 99)
+    assert after.actions[line].end == 7
+    check(after.events)
+
+
+def test_duration_of_a_hold():
+    events = [key(0, "w"), *(key(0.5 + i * 0.1, "w") for i in range(41)), key(4.6, "w", False), *tap(6)]
+    after, line = Timeline(events).resized(0, 2)
+    check(after.events)
+    assert (after.actions[line].seconds, after.events[-1].t) == (2, 6.1)
+    assert after.resized(line, 5)[0].actions[0].seconds == 5
+    assert after.resized(line, 0)[0].actions[0].seconds == 0.05
+
+
+def test_duration_of_a_drag_keeps_its_whole_path():
+    timeline = Timeline([button(1), move(1.5, 200), move(2, 300), button(3, pressed=False, x=300)])
+    after, line = timeline.resized(1, 1)
+    assert [(e.x, e.t) for e in after.events[:-1]] == [(10, 1), (200, 1.25), (300, 1.5), (300, 2)]
+    assert after.actions[line].kind == "drag"
+
+
+def test_unfinished_press_is_not_stretched_by_another_action():
+    timeline = Timeline([key(0, "w"), *tap(1), button(2, "right"), Event(3, "wait")])
+    after, _ = timeline.moved(row(timeline, "key", 1), 8)
+    check(after.events)
+    assert [a.seconds for a in after.actions if a.name in ("w", "right")] == [3, 1]
+    after, line = timeline.moved(row(timeline, "button"), 5)
+    assert (after.actions[line].start, after.actions[line].end) == (5, 6)
+
+
+def test_stray_release_does_not_free_a_key_moved_before_it():
+    timeline = Timeline([key(1, "w", False), key(3, "w"), key(4, "w", False)])
+    after, line = timeline.moved(row(timeline, "key"), 0.5)
+    check(after.events)
+    assert after.actions[line].seconds == 1
+
+
+def test_locked_click_moved_to_another_turn_goes_to_its_place():
+    timeline = Timeline([move(0, 1), turn(1), *click(1.01, x=50), move(3, 400), turn(4)])
+    after, _ = timeline.moved(row(timeline, "button"), 4.01)
+    press = next(i for i, e in enumerate(after.events) if e.kind == "button")
+    assert after.events[press - 1] == Event(after.events[press].t, "move", x=50, y=10)
+
+
+def landings(events):
+    """Por clique e velocidade: se o player clicaria onde o cursor está, e que lugar é esse."""
+    found, turned, position = set(), None, None
+    for event in events:
+        if event.kind == "relative":
+            turned = event.t
+        elif event.kind in ("move", "button", "scroll"):
+            if event.kind == "move":
+                turned = None
+            for speed in (0.5, 1, 3, 10):
+                gap = None if turned is None else event.t - turned
+                if event.kind != "move" and gap is not None and min(gap, gap / speed) < 0.05:
+                    found.add((event.x, speed, position))
+            position = event.x, event.y
+    return found
+
+
+def test_random_drags_change_one_action_and_break_nothing():
+    choose = random.Random(11)
+    for _ in range(250):
+        events, held, now = [], {}, 0.0
+        for number in range(50):
+            now += choose.choice([0, 0.001, 0.03, 0.05, 0.3, 1.7])
+            kind = choose.choice(["move", "turn", "turn", "scroll", "key", "button", "key"])
+            place = number * 20  # cada clique tem o seu lugar
+            if kind in ("key", "button"):
+                name = choose.choice(["w", "e"] if kind == "key" else ["left", "right"])
+                pressed = (kind, name) not in held or kind == "key" and choose.random() < 0.3
+                held[kind, name] = None
+                if not pressed:
+                    del held[kind, name]
+                events.append(key(now, name, pressed) if kind == "key" else
+                              button(now, name, pressed, x=place))
+            else:
+                events.append(Event(now, "scroll", x=place, dy=-1) if kind == "scroll" else
+                              move(now, place) if kind == "move" else turn(now, number + 1))
+        if choose.random() < 0.7:  # às vezes o macro termina com algo apertado
+            events += [key(now, name, False) if kind == "key" else
+                       button(now, name, False, x=2000 + i) for i, (kind, name) in enumerate(held)]
+        timeline = Timeline(events)
+        for _ in range(8):
+            line = choose.choice([i for i, a in enumerate(timeline.actions) if a.kind != "wait"])
+            action = timeline.actions[line]
+            if action.kind in ("key", "button", "drag") and choose.random() < 0.5:
+                after, new = timeline.resized(line, choose.choice([0, 0.2, 1, 5]))
+            else:
+                after, new = timeline.moved(line, action.start + choose.uniform(-6, 6))
+            check(after.events)
+            assert after.events[0].t >= 0 and len(after.events) <= len(timeline.events) + 60
+
+            def others(source, skip):
+                return sorted((a.control, a.start, a.end) for i, a in enumerate(source.actions)
+                              if a.kind in ("key", "button", "drag") and i != skip)
+            if action.kind in ("key", "button", "drag"):
+                assert after.actions[new].control == action.control
+                assert others(after, new) == others(timeline, line)
+            else:
+                assert others(after, None) == others(timeline, None)
+            still = [e for e, owner in zip(timeline.events, timeline._owner)
+                     if owner != line and e.kind != "wait"]
+            assert not set(still) - set(after.events)
+            assert (sorted(e.dx for e in after.events if e.kind == "relative")
+                    == sorted(e.dx for e in events if e.kind == "relative"))
+            # O player solta no fim, onde o cursor estiver, o botão que o macro não solta.
+            last = next((e for e in reversed(timeline.events)
+                         if e.kind in ("move", "button", "scroll")), None)
+            ending = [button(timeline.events[-1].t, a.name, False, x=last.x, y=last.y)
+                      for a in timeline._open if a.kind == "button"]
+            assert landings(after.events) <= landings(timeline.events + ending)
+            timeline = after
+
+
 def test_large_macro_opens_fast():
     events = [e for i in range(75_000) for e in (*tap(i * 0.8), turn(i * 0.8 + 0.2), turn(i * 0.8 + 0.25))]
     started = time.perf_counter()
     timeline = Timeline(events)
     assert len(events) == 300_000 and len(timeline.actions) > 200_000
     assert time.perf_counter() - started < 1
+    started = time.perf_counter()
+    middle = next(a for a in timeline.actions[100_000:] if a.kind == "key")
+    after, _ = timeline.moved(middle.id, middle.start + 0.3)
+    assert len(after.events) == 300_000 and time.perf_counter() - started < 1.5
