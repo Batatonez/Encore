@@ -3,6 +3,7 @@
 import sys
 from ctypes import c_short
 from threading import Lock, current_thread
+from time import sleep
 
 from pynput import keyboard, mouse
 from pynput._util import win32_vks as VK
@@ -12,9 +13,23 @@ from .model import Event, MODIFIER_KEYS
 
 _WINDOWS = sys.platform == "win32"
 if _WINDOWS:
-    from ctypes import windll
+    from ctypes import POINTER, byref, c_int, c_void_p, sizeof, windll, wintypes
 
-    from pynput._util.win32 import KEYBDINPUT, MapVirtualKey
+    from pynput._util.win32 import INPUT, INPUT_union, KEYBDINPUT, MOUSEINPUT, MapVirtualKey, SendInput
+
+    _user32 = windll.user32
+    _user32.GetCursorPos.argtypes = (POINTER(wintypes.POINT),)
+    _user32.GetCursorPos.restype = wintypes.BOOL
+    _user32.SetCursorPos.argtypes = (c_int, c_int)
+    _user32.SetCursorPos.restype = wintypes.BOOL
+    _user32.GetSystemMetrics.argtypes = (c_int,)
+    _user32.GetSystemMetrics.restype = c_int
+    _user32.SetThreadDpiAwarenessContext.argtypes = (c_void_p,)
+    _user32.SetThreadDpiAwarenessContext.restype = c_void_p
+    _user32.GetAsyncKeyState.argtypes = (c_int,)
+    _user32.GetAsyncKeyState.restype = c_short
+    MapVirtualKey.restype = wintypes.UINT
+    SendInput.restype = wintypes.UINT
 
 _BUTTONS = {"left", "right", "middle", "x1", "x2"}
 
@@ -42,6 +57,43 @@ _WIN_MODIFIER_VKS = {vk for name, vk in _WIN_VKS.items() if name in MODIFIER_KEY
 
 def _windows_key_is_down(vk):
     return bool(windll.user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def _absolute_axis(pixel, origin, size):
+    # Arredonda para cima para cair dentro do pixel após a divisão do Windows.
+    return max(0, min(65535, ((pixel - origin) * 65536 + size - 1) // size))
+
+
+def _windows_cursor_position():
+    point = wintypes.POINT()
+    if _user32.GetCursorPos(byref(point)):
+        return point.x, point.y
+
+
+def _send_mouse(*packets):
+    entries = (INPUT * len(packets))(*(
+        INPUT(type=INPUT.MOUSE, value=INPUT_union(
+            mi=MOUSEINPUT(dwFlags=flags, dx=dx, dy=dy, mouseData=data)))
+        for flags, dx, dy, data in packets
+    ))
+    SendInput(len(entries), entries, sizeof(INPUT))
+
+
+def _ensure_cursor_pixel(position):
+    if _windows_cursor_position() != position:
+        _user32.SetCursorPos(*position)
+
+
+def _windows_move(position):
+    x, y = position
+    left, top, width, height = (_user32.GetSystemMetrics(metric) for metric in (76, 77, 78, 79))
+    # MOVE | ABSOLUTE | VIRTUALDESK
+    _send_mouse((0xC001, _absolute_axis(x, left, width), _absolute_axis(y, top, height), 0))
+    _ensure_cursor_pixel(position)
+
+
+# MOVE | MOVE_NOCOALESCE preserva os dois movimentos consecutivos.
+_MOUSE_NUDGE = ((0x2001, 1, 0, 0), (0x2001, -1, 0, 0))
 
 
 def modifiers_released():
@@ -302,11 +354,38 @@ class Output:
 
         if event.kind == "wait":
             return
+        if _WINDOWS:
+            # Mantém as métricas e o cursor em pixels físicos nesta thread,
+            # inclusive quando o processo não foi inicializado pelo Qt.
+            previous = _user32.SetThreadDpiAwarenessContext(-3)  # PER_MONITOR_AWARE
+            try:
+                self._send_windows_mouse(event)
+            finally:
+                if previous:
+                    _user32.SetThreadDpiAwarenessContext(previous)
+            return
         position = (event.x, event.y)
         if event.kind == "move" or self._mouse.position != position:
             self._mouse.position = position
         if event.kind == "button":
             action = self._mouse.press if event.pressed else self._mouse.release
             action(mouse.Button[event.button])
+        elif event.kind == "scroll":
+            self._mouse.scroll(event.dx, event.dy)
+
+    def _send_windows_mouse(self, event):
+        position = (event.x, event.y)
+        moved = event.kind == "move" or _windows_cursor_position() != position
+        if moved:
+            _windows_move(position)
+        if event.kind == "button":
+            if moved:
+                sleep(0.015)
+            if event.pressed:
+                _send_mouse(*_MOUSE_NUDGE)
+                _ensure_cursor_pixel(position)
+            released, pressed, data = mouse.Button[event.button].value
+            _send_mouse((pressed if event.pressed else released, 0, 0, data), *_MOUSE_NUDGE)
+            _ensure_cursor_pixel(position)
         elif event.kind == "scroll":
             self._mouse.scroll(event.dx, event.dy)

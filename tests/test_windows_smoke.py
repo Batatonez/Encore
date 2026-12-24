@@ -1,6 +1,7 @@
 """Smoke tests for real Windows input injection and playback timing."""
 
 import ctypes
+from ctypes import wintypes
 import statistics
 import sys
 import time
@@ -42,19 +43,153 @@ def _observe_until(predicate, timeout=0.1):
 
 
 def _cursor_position():
-    class POINT(ctypes.Structure):
-        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+    position = inputs._windows_cursor_position()
+    assert position is not None, "GetCursorPos failed; desktop session may be unavailable"
+    return position
 
-    point = POINT()
-    assert ctypes.windll.user32.GetCursorPos(ctypes.byref(point)), "GetCursorPos failed; desktop session may be unavailable"
-    return point.x, point.y
+
+@pytest.fixture
+def mouse_window():
+    user32 = inputs._user32
+    user32.CreateWindowExW.argtypes = (
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+    )
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DestroyWindow.argtypes = (wintypes.HWND,)
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.WindowFromPoint.argtypes = (wintypes.POINT,)
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.PeekMessageW.argtypes = (
+        ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+    )
+    user32.PeekMessageW.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = (ctypes.POINTER(wintypes.MSG),)
+    user32.DispatchMessageW.restype = wintypes.LPARAM
+    previous = user32.SetThreadDpiAwarenessContext(-3)
+    assert previous
+    try:
+        # WS_EX_NOACTIVATE | WS_EX_TOPMOST, WS_POPUP | WS_VISIBLE | SS_NOTIFY
+        window = user32.CreateWindowExW(
+            0x08000008, "STATIC", "Encore input test", 0x90000100,
+            20, 20, 160, 120, None, None, None, None,
+        )
+        assert window, "Could not create a window on the interactive desktop"
+        try:
+            assert user32.WindowFromPoint(wintypes.POINT(100, 80)) == window
+            yield window, (100, 80)
+        finally:
+            user32.DestroyWindow(window)
+    finally:
+        user32.SetThreadDpiAwarenessContext(previous)
+
+
+def _mouse_window_messages(window):
+    user32 = inputs._user32
+    message = wintypes.MSG()
+    while user32.PeekMessageW(ctypes.byref(message), window, 0, 0, 1):
+        yield message
+        user32.DispatchMessageW(ctypes.byref(message))
 
 
 @requires_windows
-def test_output_moves_cursor_to_exact_points():
+def test_output_sends_raw_motion_after_each_button_transition(mouse_window):
+    window, (x, y) = mouse_window
+    user32 = inputs._user32
+
+    class RawDevice(ctypes.Structure):
+        _fields_ = [("page", wintypes.USHORT), ("usage", wintypes.USHORT),
+                    ("flags", wintypes.DWORD), ("target", wintypes.HWND)]
+
+    class RawHeader(ctypes.Structure):
+        _fields_ = [("type", wintypes.DWORD), ("size", wintypes.DWORD),
+                    ("device", wintypes.HANDLE), ("param", wintypes.WPARAM)]
+
+    class RawMouse(ctypes.Structure):
+        _fields_ = [("header", RawHeader), ("flags", wintypes.USHORT),
+                    ("buttons", wintypes.ULONG), ("raw_buttons", wintypes.ULONG),
+                    ("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("extra_info", wintypes.ULONG)]
+
+    user32.RegisterRawInputDevices.argtypes = (ctypes.POINTER(RawDevice), wintypes.UINT, wintypes.UINT)
+    user32.RegisterRawInputDevices.restype = wintypes.BOOL
+    user32.GetRawInputData.argtypes = (
+        wintypes.HANDLE, wintypes.UINT, ctypes.c_void_p, ctypes.POINTER(wintypes.UINT), wintypes.UINT,
+    )
+    user32.GetRawInputData.restype = wintypes.UINT
+
+    observed = []
+
+    def pump():
+        for message in _mouse_window_messages(window):
+            if message.message == 0x00FF:  # WM_INPUT
+                packet = RawMouse()
+                size = wintypes.UINT(ctypes.sizeof(packet))
+                read = user32.GetRawInputData(
+                    message.lParam, 0x10000003, ctypes.byref(packet),
+                    ctypes.byref(size), ctypes.sizeof(RawHeader),
+                )
+                if read == ctypes.sizeof(packet) and packet.header.type == 0 and not packet.header.device:
+                    observed.append((packet.buttons & 0xffff, packet.flags, packet.dx, packet.dy))
+
+    def send_and_check(event, matches):
+        pump()
+        observed.clear()
+        start = time.perf_counter()
+        output.send(event)
+
+        def received():
+            pump()
+            return matches()
+
+        assert _eventually(received, timeout=max(0, start + 0.05 - time.perf_counter())), observed
+        assert time.perf_counter() - start < 0.05, observed
+        assert _cursor_position() == (event.x, event.y)
+
+    def after_button(button):
+        transition_seen = False
+        for buttons, flags, dx, dy in observed:
+            if transition_seen and not buttons and not flags & 1 and (dx, dy) in ((1, 0), (-1, 0)):
+                return True
+            transition_seen |= bool(buttons & button)
+        return False
+
     output = Output()
     original = _cursor_position()
-    points = ((original[0] + 31, original[1] + 23), (original[0] + 57, original[1] + 41))
+    down = False
+    registered = False
+    try:
+        output.send(Event(0, "move", x=x - 10, y=y))
+        registered = user32.RegisterRawInputDevices(
+            ctypes.byref(RawDevice(1, 2, 0x100, window)), 1, ctypes.sizeof(RawDevice)
+        )
+        assert registered
+        send_and_check(Event(0, "move", x=x, y=y),
+                       lambda: any(not buttons and flags & 1 for buttons, flags, _, _ in observed))
+        assert user32.WindowFromPoint(wintypes.POINT(x, y)) == window
+        down = True
+        send_and_check(Event(0, "button", x=x, y=y, button="left", pressed=True),
+                       lambda: after_button(0x01))
+        send_and_check(Event(0, "button", x=x, y=y, button="left"),
+                       lambda: after_button(0x02))
+        down = False
+    finally:
+        if down:
+            output.send(Event(0, "button", x=x, y=y, button="left"))
+        if registered:
+            assert user32.RegisterRawInputDevices(
+                ctypes.byref(RawDevice(1, 2, 1, None)), 1, ctypes.sizeof(RawDevice)
+            )
+        output.send(Event(0, "move", x=original[0], y=original[1]))
+
+
+@requires_windows
+def test_output_moves_cursor_to_exact_points(mouse_window):
+    output = Output()
+    original = _cursor_position()
+    _, (x, y) = mouse_window
+    points = ((x - 31, y - 23), (x + 57, y + 41))
     try:
         for point in points:
             output.send(Event(0, "move", x=point[0], y=point[1]))
