@@ -4,7 +4,12 @@ import time
 from dataclasses import replace
 from threading import TIMEOUT_MAX, Event as Signal, Lock, Thread, current_thread
 
+from .inputs import prioritize
 from .model import Event, Playback, Profile
+
+# Pouco mais que um quadro a 30 FPS. Uma tecla que muda duas vezes no mesmo quadro o jogo
+# pode nem ver; um atraso menor que isso ele não percebe e o macro recupera.
+_FRAME_SECONDS = 0.035
 
 
 class Player:
@@ -16,6 +21,7 @@ class Player:
         self._lock = Lock()
         self._thread: Thread | None = None
         self._cancel = Signal()
+        self._changed: dict[tuple[str, str], float] = {}  # quando cada tecla ou botão mudou
 
     @property
     def active(self) -> bool:
@@ -63,7 +69,9 @@ class Player:
     def _run(self, events: tuple[Event, ...], playback: Playback,
              intro: tuple[Event, ...], intro_speed: float) -> None:
         error = None
+        self._changed.clear()
         try:
+            prioritize(True)
             if events:
                 if self._ready is not None:
                     deadline = time.perf_counter() + 2
@@ -77,6 +85,7 @@ class Player:
         except Exception as exc:
             error = exc
         finally:
+            prioritize(False)
             if self._on_finish is not None:
                 self._on_finish(error)
 
@@ -110,12 +119,34 @@ class Player:
                 self._output.send(event)
 
         try:
-            for event in events:
-                target = min(started + event.t / speed, deadline)
-                if self._wait_until(target) or time.perf_counter() >= deadline:
+            index = 0
+            while index < len(events):
+                event = events[index]
+                index += 1
+                control = changes = None
+                target = earliest = started + event.t / speed
+                if event.kind in ("key", "button"):
+                    control = (event.kind, event.key if event.kind == "key" else event.button)
+                    changes = event.pressed != (control in held)  # falso na repetição automática
+                    if changes and control in self._changed:
+                        earliest = max(target, self._changed[control] + _FRAME_SECONDS)
+                if self._wait_until(min(earliest, deadline)):
                     break
+                now = time.perf_counter()
+                if now >= deadline:
+                    break
+                if now - target > _FRAME_SECONDS:
+                    # Correr atrás espremeria as próximas ações: o resto do ciclo anda junto.
+                    started += now - target
                 if event.kind == "wait":
                     continue
+                # Junta os movimentos seguidos que já venceram, sem passar por cima de outra ação.
+                while (event.kind in ("move", "relative") and index < len(events)
+                       and events[index].kind == event.kind
+                       and started + events[index].t / speed <= now):
+                    following = events[index]
+                    index += 1
+                    event = replace(following, dx=event.dx + following.dx, dy=event.dy + following.dy)
                 if event.kind in ("move", "relative"):
                     turned_at = event.t if event.kind == "relative" else None
                 # O cursor só fica livre após 0,05 s tanto no tempo gravado quanto no real.
@@ -123,11 +154,12 @@ class Player:
                 relative = turned_at is not None and min(interval, interval / speed) < 0.05
                 if event.kind in ("move", "button", "scroll"):
                     position = (event.x, event.y)
-                if event.kind in ("key", "button"):
-                    control = (event.kind, event.key if event.kind == "key" else event.button)
+                if control is not None:
                     if event.pressed:
                         held[control] = event
                     send(event)
+                    if changes:
+                        self._changed[control] = time.perf_counter()
                     if not event.pressed:
                         held.pop(control, None)
                 else:
@@ -135,11 +167,14 @@ class Player:
         except Exception as exc:
             error = exc
         finally:
-            for event in reversed(held.values()):
+            for control, event in reversed(held.items()):
+                if error is None and control in self._changed:
+                    self._wait_until(self._changed[control] + _FRAME_SECONDS)  # não espera se parou
                 try:
                     if event.kind == "button":
                         event = replace(event, x=position[0], y=position[1])
                     send(replace(event, pressed=False))
+                    self._changed[control] = time.perf_counter()
                 except Exception as exc:
                     if error is None:
                         error = exc

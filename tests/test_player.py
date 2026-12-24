@@ -391,9 +391,13 @@ def test_relative_turn_is_exact_and_marks_clicks_until_cursor_is_free(speed):
     player = Player(output)
     player.play(events, Playback(speed=speed, count=2))
     player.wait(5)
-    cycle = output.sent[:len(output.sent) // 2]
-    assert output.sent[len(cycle):] == cycle  # o ciclo seguinte volta a posicionar o clique
-    assert sum(event.dx for event, _ in cycle) == 301 and sum(event.dy for event, _ in cycle) == -99
+    # Movimentos vencidos se juntam, então cada ciclo pode ter um número diferente deles.
+    second = [event for event, _ in output.sent].index(events[0], 1)
+    cycle, following = output.sent[:second], output.sent[second:]
+    for sent in (cycle, following):
+        assert sum(event.dx for event, _ in sent) == 301 and sum(event.dy for event, _ in sent) == -99
+    actions = [[item for item in sent if item[0].kind != "relative"] for sent in (cycle, following)]
+    assert actions[0] == actions[1]  # o ciclo seguinte volta a posicionar o clique
     marks = [relative for event, relative in cycle if event.kind in ("button", "scroll")]
     assert marks == [False, False, True, True, True, False, True]
     assert not any(relative for event, relative in cycle if event.kind in ("move", "relative", "key"))
@@ -433,3 +437,169 @@ def test_click_reposition_threshold_uses_recorded_and_real_time(interval, speed,
     )
     player.wait(5)
     assert marks == [relative]
+
+
+FRAME = player_module._FRAME_SECONDS
+
+
+class FakeTime:
+    """Relógio falso: dormir e enviar avançam o tempo; `stalls` atrasa o envio de número n."""
+
+    def __init__(self, monkeypatch, stalls=(), cost=0.0):
+        self.now = 100.0
+        self.sent = []
+        self.stalls = dict(stalls)
+        self.cost = cost
+        self.on_sleep = None
+        monkeypatch.setattr(player_module, "time", self)
+        self.player = Player(self)
+        monkeypatch.setattr(self.player._cancel, "wait", self.wait)
+
+    def perf_counter(self):
+        return self.now
+
+    def sleep(self, delay):
+        self.now += delay
+        if self.on_sleep:
+            self.on_sleep()
+
+    def wait(self, delay):
+        self.sleep(delay)
+        return self.player._cancel.is_set()
+
+    def send(self, event, relative=False):
+        self.sent.append((self.now - 100, event))
+        self.now += self.cost + self.stalls.get(len(self.sent), 0)
+
+    def play(self, events, playback=None, intro=None):
+        self.player.play(events, playback or Playback(), intro)
+        self.player.wait(5)
+        assert not self.player.active
+        return self.sent
+
+
+def taps(count, hold, gap, names="wasd"):
+    events = []
+    for index in range(count):
+        start = index * (hold + gap)
+        key = names[index % len(names)]
+        events += [Event(start, "key", key=key, pressed=True), Event(start + hold, "key", key=key)]
+    return events
+
+
+def assert_minimum_between_changes(sent):
+    last = {}
+    for at, event in sent:
+        control = event.key or event.button
+        if control:
+            assert at - last.get(control, -1) >= FRAME - 1e-9, event
+            last[control] = at
+
+
+def test_stall_shifts_the_rest_without_skipping_reordering_or_squeezing(monkeypatch):
+    events = taps(6, 0.08, 0.05)
+    sent = FakeTime(monkeypatch, stalls={3: 0.7}).play(events)
+    assert [event for _, event in sent] == events
+    times = [at for at, _ in sent]
+    assert times[:3] == pytest.approx([event.t for event in events[:3]])
+    # O envio 3 travou 0,7 s; o seguinte sai vencido e os demais guardam o espaço gravado.
+    gaps = [b - a for a, b in zip(times[3:], times[4:])]
+    assert gaps == pytest.approx([b.t - a.t for a, b in zip(events[3:], events[4:])])
+
+
+def test_small_delays_do_not_accumulate(monkeypatch):
+    events = taps(200, 0.06, 0.06)
+    sent = FakeTime(monkeypatch, cost=0.02).play(events)
+    assert [at for at, _ in sent] == pytest.approx([event.t for event in events])
+
+
+@pytest.mark.parametrize("speed", [1, 10])
+@pytest.mark.parametrize("kind", ["key", "button"])
+def test_same_control_changes_at_most_once_per_frame_even_across_cycles(monkeypatch, speed, kind):
+    names = {"key": "w"} if kind == "key" else {"button": "left"}
+    events = [Event(t, kind, pressed=pressed, **names)
+              for t, pressed in ((0, True), (0.01, False), (0.02, True), (0.03, False), (0.04, True))]
+    intro = Profile("Início", "1" * 32, events=events[:2])
+    sent = FakeTime(monkeypatch).play(events, Playback(speed=speed, count=3), intro)
+    assert [event.pressed for _, event in sent] == [True, False] * 10
+    assert_minimum_between_changes(sent)
+
+
+def test_different_controls_and_key_repeat_do_not_wait(monkeypatch):
+    events = [Event(0, "key", key="w", pressed=True), Event(0.005, "key", key="d", pressed=True),
+              Event(0.01, "key", key="w", pressed=True), Event(0.015, "key", key="w", pressed=True),
+              Event(0.05, "key", key="w"), Event(0.055, "key", key="d")]
+    sent = FakeTime(monkeypatch).play(events)
+    assert [at for at, _ in sent] == pytest.approx([event.t for event in events])
+
+
+@pytest.mark.parametrize("speed", [1, 10])
+def test_overdue_motion_merges_with_exact_sum_and_never_crosses_actions(monkeypatch, speed):
+    events = []
+    for index in range(600):
+        t = index / 1000
+        if index % 200 == 100:
+            events.append(Event(t, "key", key="e", pressed=True))
+        elif index % 200 == 150:
+            events.append(Event(t, "key", key="e"))
+        elif 300 <= index < 400:
+            events.append(Event(t, "move", x=index, y=-index))
+        else:
+            events.append(Event(t, "relative", dx=index % 7 - 2, dy=-(index % 5)))
+    sent = FakeTime(monkeypatch, stalls={20: 0.4}, cost=0.003).play(events, Playback(speed=speed))
+    assert len(sent) < len(events)
+
+    def summary(items):
+        """Soma do giro e último destino em cada trecho entre ações."""
+        parts, total = [], [0, 0]
+        previous = None
+        for event in items:
+            if event.kind == "relative":
+                total[0] += event.dx
+                total[1] += event.dy
+            elif event.kind == "move":
+                if previous == "move":
+                    parts.pop()
+                parts.append((*total, event.x, event.y))
+            else:
+                parts.append((*total, event.key, event.pressed))
+            previous = event.kind
+        return parts, total
+
+    assert summary([event for _, event in sent]) == summary(events)
+    assert_minimum_between_changes(sent)
+
+
+def test_stop_is_immediate_during_the_minimum_wait(monkeypatch):
+    clock = FakeTime(monkeypatch)
+
+    def stop_soon():
+        if clock.now >= 100.012:
+            clock.player.stop()
+
+    clock.on_sleep = stop_soon
+    press = Event(0, "key", key="e", pressed=True)
+    sent = clock.play([press, Event(0.001, "key", key="e"), replace(press, t=1)])
+    assert [event.pressed for _, event in sent] == [True, False]
+    assert sent[-1][0] < FRAME
+
+
+def test_time_mode_ends_on_the_clock_despite_a_stall(monkeypatch):
+    events = taps(50, 0.05, 0.05)
+    clock = FakeTime(monkeypatch, stalls={3: 0.5})
+    sent = clock.play(events, Playback(mode="time", seconds=1.03))
+    assert [event for _, event in sent[:-1]] == events[:len(sent) - 1]
+    assert 1.03 <= clock.now - 100 <= 1.03 + FRAME
+    assert not sent[-1][1].pressed and len(sent) % 2 == 0
+    assert_minimum_between_changes(sent)
+
+
+@pytest.mark.parametrize("failure", [None, KEY])
+def test_priority_is_raised_only_while_playing(monkeypatch, failure):
+    calls = []
+    monkeypatch.setattr(player_module, "prioritize", calls.append)
+    finished = []
+    player = Player(Output(fail_on=failure), on_finish=lambda error: finished.append(calls.copy()))
+    player.play([KEY], Playback())
+    player.wait(1)
+    assert finished == [[True, False]]

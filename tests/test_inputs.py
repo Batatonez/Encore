@@ -524,3 +524,22 @@ def test_raw_packets_filter_absolute_empty_and_injected(hub, monkeypatch):
     raw(3, -4, flags=8)
     assert events == [Event(0, "relative", dx=1, dy=2),
                       Event(0, "relative", x=10, y=20, dx=3, dy=-4, pressed=True)]
+
+
+def test_priority_follows_recording_and_leaves_power_saving(monkeypatch):
+    api = Mock()
+    states = []
+    api.SetProcessInformation.side_effect = lambda process, kind, data, size: states.append((kind, data))
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    monkeypatch.setattr(inputs, "_kernel32", api, raising=False)
+    monkeypatch.setattr(inputs, "_PowerThrottling", lambda *values: values, raising=False)
+    monkeypatch.setattr(inputs, "byref", lambda value: value, raising=False)
+    monkeypatch.setattr(inputs, "sizeof", len, raising=False)
+    monkeypatch.setattr(inputs, "_RawMouse", Mock())
+    listener = inputs.InputHub(Mock(), Mock())
+    listener.start_motion()
+    assert states == [(4, (1, 1, 0))]
+    api.SetPriorityClass.assert_called_once_with(-1, 0x8000)
+    listener.stop_motion()
+    assert states[1:] == [(4, (1, 0, 0))]
+    assert api.SetPriorityClass.call_args == call(-1, 0x20)
