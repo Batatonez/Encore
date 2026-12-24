@@ -95,6 +95,12 @@ class FakeHub:
         self.running = False
         self.capture = None
 
+    def start_motion(self):
+        self.calls.append("start_motion")
+
+    def stop_motion(self):
+        self.calls.append("stop_motion")
+
     def set_hotkeys(self, hotkeys, emergency=""):
         self.hotkeys, self.emergency = hotkeys, emergency
 

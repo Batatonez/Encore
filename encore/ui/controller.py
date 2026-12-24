@@ -404,6 +404,7 @@ class Controller(QObject):
         self.changed.emit()
 
     def _begin_recording(self) -> None:
+        self.hub.start_motion()
         self._recording_since = time.monotonic()
         self.recorder.start()
         self.state = State.RECORDING
@@ -415,6 +416,7 @@ class Controller(QObject):
             self.notice.emit("A gravação chegou ao tamanho máximo e parou. O macro foi salvo", False)
 
     def _finish_recording(self, drop_last_click: bool) -> None:
+        self.hub.stop_motion()
         events = self.recorder.stop(drop_last_click=drop_last_click)[:MAX_EVENTS]
         target, self._target = self._target, None
         self.state = State.IDLE

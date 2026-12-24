@@ -99,7 +99,16 @@ class Player:
     ) -> None:
         held: dict[tuple[str, str], Event] = {}
         position = (0, 0)
+        relative = False  # no meio de um giro com o cursor preso
+        turned_at = None
         error = None
+
+        def send(event):
+            if relative and event.kind in ("button", "scroll"):
+                self._output.send(event, relative=True)
+            else:
+                self._output.send(event)
+
         try:
             for event in events:
                 target = min(started + event.t / speed, deadline)
@@ -107,17 +116,22 @@ class Player:
                     break
                 if event.kind == "wait":
                     continue
+                if event.kind in ("move", "relative"):
+                    turned_at = event.t if event.kind == "relative" else None
+                # O cursor só fica livre após 0,05 s tanto no tempo gravado quanto no real.
+                interval = event.t - turned_at if turned_at is not None else 0
+                relative = turned_at is not None and min(interval, interval / speed) < 0.05
                 if event.kind in ("move", "button", "scroll"):
                     position = (event.x, event.y)
                 if event.kind in ("key", "button"):
                     control = (event.kind, event.key if event.kind == "key" else event.button)
                     if event.pressed:
                         held[control] = event
-                    self._output.send(event)
+                    send(event)
                     if not event.pressed:
                         held.pop(control, None)
                 else:
-                    self._output.send(event)
+                    send(event)
         except Exception as exc:
             error = exc
         finally:
@@ -125,7 +139,7 @@ class Player:
                 try:
                     if event.kind == "button":
                         event = replace(event, x=position[0], y=position[1])
-                    self._output.send(replace(event, pressed=False))
+                    send(replace(event, pressed=False))
                 except Exception as exc:
                     if error is None:
                         error = exc
