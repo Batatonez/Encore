@@ -1,6 +1,7 @@
 import gc
 import os
 import re
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -483,6 +484,48 @@ def test_application_and_window_have_icon(app, window):
         for size in sizes:
             assert size in icon.availableSizes()
             assert icon.pixmap(size, 1.0).size() == size
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Ícones nativos do Windows")
+def test_windows_native_icons_survive_always_on_top():
+    subprocess.run(
+        [sys.executable, "-c",
+         "import runpy, sys; runpy.run_path(sys.argv[1])['_check_windows_native_icons']()",
+         str(Path(__file__).resolve())],
+        env={**os.environ, "QT_QPA_PLATFORM": "windows"},
+        check=True, timeout=30,
+    )
+
+
+def _check_windows_native_icons():
+    from ctypes import c_ssize_t, windll, wintypes
+
+    app = QApplication([])
+    assert app.platformName() == "windows"
+    prepare(app)
+    controller = make_controller([profile(1, "Login")])
+    window = Window(controller)
+    send = windll.user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    send.restype = c_ssize_t
+
+    def check_icons():
+        app.processEvents()
+        hwnd = int(window.winId())
+        assert send(hwnd, 0x007F, 1, 0), "ICON_BIG"
+        assert send(hwnd, 0x007F, 0, 0) or send(hwnd, 0x007F, 2, 0), "ICON_SMALL/ICON_SMALL2"
+        return hwnd
+
+    window.show()
+    hwnd = check_icons()
+    # Exige a reaplicação mesmo se a troca de flags reutilizar o HWND.
+    for kind in (0, 1):
+        send(hwnd, 0x0080, kind, 0)
+    checked = window.on_top.isChecked()
+    window.on_top.click()
+    assert controller.settings.always_on_top == (not checked)
+    check_icons()
+    window.close()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows AppUserModelID")

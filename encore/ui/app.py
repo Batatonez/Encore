@@ -16,6 +16,32 @@ from encore.ui.window import Window
 
 APP_USER_MODEL_ID = "Encore.Portable.Desktop"
 ICON_PATH = Path(__file__).parent / "assets" / "encore.ico"
+_windows_icons: dict[int, int] = {}
+
+
+def _set_windows_window_icons(hwnd: int) -> None:
+    from ctypes import c_ssize_t, windll, wintypes
+
+    with suppress(AttributeError, OSError):
+        user32 = windll.user32
+        load = user32.LoadImageW
+        load.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                         wintypes.INT, wintypes.INT, wintypes.UINT]
+        load.restype = wintypes.HANDLE
+        send = user32.SendMessageW
+        send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        send.restype = c_ssize_t
+        for kind, x_metric, y_metric in ((0, 49, 50), (1, 11, 12)):  # ICON_SMALL, ICON_BIG
+            icon = _windows_icons.get(kind)
+            if not icon:
+                icon = load(None, str(ICON_PATH), 1, user32.GetSystemMetrics(x_metric),
+                            user32.GetSystemMetrics(y_metric), 0x0010)  # IMAGE_ICON, LR_LOADFROMFILE
+                if not icon:
+                    continue
+                # O Windows usa estes HICONs até a janela ser destruída. Reutilize-os
+                # durante toda a vida do processo, inclusive ao trocar de HWND.
+                _windows_icons[kind] = icon
+            send(hwnd, 0x0080, kind, icon)  # WM_SETICON
 
 
 def _set_windows_app_id() -> None:

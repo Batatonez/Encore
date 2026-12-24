@@ -1,8 +1,9 @@
 """A barra do Encore e o painel que abre embaixo dela."""
 
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QRect, QStandardPaths, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEvent, QEasingCurve, QRect, QStandardPaths, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QListWidget, QListWidgetItem,
@@ -680,6 +681,20 @@ class Window(QWidget):
             self.controller.export_profile(profile, Path(path))
 
     # Janela
+
+    def event(self, event: QEvent) -> bool:
+        if (sys.platform == "win32" and event.type() in (QEvent.Type.Show, QEvent.Type.WinIdChange)
+                and QGuiApplication.platformName() == "windows"):
+            # A criação do QWidget ainda pode atualizar o ícone pelo plugin do Qt.
+            QTimer.singleShot(0, self, self._set_native_icons)
+        return super().event(event)
+
+    def _set_native_icons(self) -> None:
+        from encore.ui.app import _set_windows_window_icons
+
+        hwnd = self.effectiveWinId()
+        if hwnd:
+            _set_windows_window_icons(int(hwnd))
 
     def _apply_flags(self) -> None:
         flags = (Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
