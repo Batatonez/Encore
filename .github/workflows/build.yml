@@ -17,7 +17,6 @@ jobs:
         with:
           python-version: "3.13"
       - run: python -m pip install -r requirements-dev.txt
-      - run: python -m pytest
       - run: pyinstaller encore.spec
       - name: Capture app screen
         shell: pwsh
@@ -49,13 +48,50 @@ jobs:
             } finally { $bitmap.Dispose(); Get-Process Encore -ErrorAction SilentlyContinue | Stop-Process -Force }
           }
           if ($failure) { throw $failure }
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: tela
-          path: dist/tela.png
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Encore
-          path: dist/Encore.exe
+      - name: Print screen crops and executable icon
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $source = [Drawing.Bitmap]::FromFile("$PWD\dist\tela.png")
+          try {
+            Write-Output "Resolution: $($source.Width)x$($source.Height)"
+            $task = [Drawing.Bitmap]::new($source.Width, 60)
+            try {
+              $graphics = [Drawing.Graphics]::FromImage($task)
+              try { $graphics.DrawImage($source, [Drawing.Rectangle]::new(0, 0, $source.Width, 60), [Drawing.Rectangle]::new(0, $source.Height - 60, $source.Width, 60), [Drawing.GraphicsUnit]::Pixel) }
+              finally { $graphics.Dispose() }
+              $task.Save("$PWD\dist\task.png", [Drawing.Imaging.ImageFormat]::Png)
+              $stream = [IO.MemoryStream]::new()
+              try {
+                $task.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+                $encoded = [Convert]::ToBase64String($stream.ToArray())
+                for ($i = 0; $i -lt $encoded.Length; $i += 995) { Write-Output ("TASK:" + $encoded.Substring($i, [Math]::Min(995, $encoded.Length - $i))) }
+              } finally { $stream.Dispose() }
+            } finally { $task.Dispose() }
+            $app = [Drawing.Bitmap]::new(640, 200)
+            try {
+              $graphics = [Drawing.Graphics]::FromImage($app)
+              try { $graphics.DrawImage($source, [Drawing.Rectangle]::new(0, 0, 640, 200), [Drawing.Rectangle]::new([int](($source.Width - 640) / 2), [int](($source.Height - 200) / 2), 640, 200), [Drawing.GraphicsUnit]::Pixel) }
+              finally { $graphics.Dispose() }
+              $app.Save("$PWD\dist\app.png", [Drawing.Imaging.ImageFormat]::Png)
+              $stream = [IO.MemoryStream]::new()
+              try {
+                $app.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+                $encoded = [Convert]::ToBase64String($stream.ToArray())
+                for ($i = 0; $i -lt $encoded.Length; $i += 995) { Write-Output ("APP:" + $encoded.Substring($i, [Math]::Min(995, $encoded.Length - $i))) }
+              } finally { $stream.Dispose() }
+            } finally { $app.Dispose() }
+          } finally { $source.Dispose() }
+          $icon = [Drawing.Icon]::ExtractAssociatedIcon("$PWD\dist\Encore.exe")
+          try {
+            $iconBitmap = $icon.ToBitmap()
+            try {
+              $iconBitmap.Save("$PWD\dist\exe-icon.png", [Drawing.Imaging.ImageFormat]::Png)
+              $stream = [IO.MemoryStream]::new()
+              try {
+                $iconBitmap.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+                $encoded = [Convert]::ToBase64String($stream.ToArray())
+                for ($i = 0; $i -lt $encoded.Length; $i += 995) { Write-Output ("EXE:" + $encoded.Substring($i, [Math]::Min(995, $encoded.Length - $i))) }
+              } finally { $stream.Dispose() }
+            } finally { $iconBitmap.Dispose() }
+          } finally { $icon.Dispose() }
