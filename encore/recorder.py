@@ -48,7 +48,9 @@ class Recorder:
         self._active = False
         self._started = 0.0
         self._events: list[Event] = []
-        self._pressed: set[tuple[str, str]] = set()
+        # O último aperto do que está apertado, com `t` no relógio.
+        self._pressed: dict[tuple[str, str], Event] = {}
+        self._taken_over = False
         self._reset_motion()
 
     def _reset_motion(self) -> None:
@@ -78,7 +80,29 @@ class Recorder:
             self._events.clear()
             self._pressed.clear()
             self._reset_motion()
+            self._taken_over = False
             self._active = True
+
+    def holding(self, control: tuple[str, str]) -> bool:
+        with self._lock:
+            return control in self._pressed
+
+    def take_over(self, released: dict[tuple[str, str], float]) -> set[tuple[str, str]]:
+        """Recomeça a gravação agora, com o que a pessoa já segura apertado desde o instante zero.
+
+        `released` diz quando o macro soltou cada controle: o que foi solto depois do último
+        aperto dela o jogo vê solto, e não conta. Devolve os controles que contaram.
+        """
+        with self._lock:
+            self._started = self._clock()
+            self.cut = None
+            self._events.clear()
+            self._reset_motion()
+            self._taken_over = True
+            self._pressed = {control: event for control, event in self._pressed.items()
+                             if event.t > released.get(control, float("-inf"))}
+            self._tail = [(replace(event, t=0.0), None) for event in self._pressed.values()]
+            return set(self._pressed)
 
     def feed(self, event_sem_tempo: Event) -> int:
         """O `t` recebido é há quanto tempo a entrada aconteceu, quando ela chega atrasada."""
@@ -86,17 +110,20 @@ class Recorder:
             if not self._active:
                 return 0
             event = event_sem_tempo
-            now = self._clock() - self._started - event.t
-            if now < 0 or self.cut is not None and now + self._started > self.cut[0]:
+            at = self._clock() - event.t
+            now = at - self._started
+            # Depois de assumir, uma tecla de antes que chega atrasada ainda diz o que está apertado.
+            if now < 0 and not (self._taken_over and event.kind in ("key", "button")) or (
+                    self.cut is not None and at > self.cut[0]):
                 return 0
             now = self._now = max(now, self._now)
             cursor = None
             if event.kind in ("key", "button"):
                 control = (event.kind, event.key if event.kind == "key" else event.button)
                 if event.pressed:
-                    self._pressed.add(control)
+                    self._pressed[control] = replace(event, t=at)
                 elif control in self._pressed:
-                    self._pressed.remove(control)
+                    del self._pressed[control]
                 else:
                     return 0
             if event.kind == "move":
@@ -243,7 +270,7 @@ class Recorder:
             self._active = False
             self._close()
             events, self._events = self._events, []
-            held, self._pressed = self._pressed, set()
+            held = set(self._pressed)  # `holding` ainda responde depois de parar
 
         if drop_last_click:
             end = self._drop_stop_click(events, end)

@@ -92,6 +92,8 @@ class Player:
         self._stop_pending = lambda: False
         self.position = (0, 1)  # passo da sequência e repetição dele
         self._changed: dict[tuple[str, str], float] = {}  # quando cada tecla ou botão mudou
+        self._keep = None
+        self._kept: dict[tuple[str, str], Event] = {}  # o que o macro apertou e a pessoa continua
         self._prepared: dict[tuple[int, float], tuple[list[Event], dict[int, int | None]]] = {}
 
     @property
@@ -100,8 +102,11 @@ class Player:
             return self._thread is not None and self._thread.is_alive()
 
     def play(self, events, playback: Playback, start_profile: Profile | None = None,
-             steps: Sequence[tuple[Profile, int]] = ()) -> None:
-        """`steps` são os perfis de uma sequência e quantas vezes tocar cada um, no lugar de `events`."""
+             steps: Sequence[tuple[Profile, int]] = (), keep=None) -> None:
+        """`steps` são os perfis de uma sequência e quantas vezes tocar cada um, no lugar de `events`.
+
+        Com `keep`, a pessoa assume quando o macro acaba: o que ela segura, segundo `keep`, não é solto.
+        """
         profiles = {id(profile): profile for profile, _ in steps}
         copies = {key: tuple(profile.events) for key, profile in profiles.items()}  # uma por perfil
         parts = ([(copies[id(profile)], profile.playback.speed, count) for profile, count in steps]
@@ -115,6 +120,7 @@ class Player:
                     if self._stop_pending():
                         self._cancel.set()
                     self.position = (0, 1)
+                    self._keep = keep
                     intro = tuple(start_profile.events) if start_profile else ()
                     intro_speed = start_profile.playback.speed if start_profile else 1.0
                     self._thread = Thread(
@@ -130,9 +136,17 @@ class Player:
     def stop(self) -> None:
         self._cancel.set()
 
-    def press(self, event: Event) -> None:
-        """Repete no sistema uma tecla ou um botão que a pessoa está segurando, sem mexer no cursor."""
-        self._output.send(event, relative=True)
+    @property
+    def released(self) -> dict[tuple[str, str], float]:
+        """Quando o macro soltou pela última vez cada tecla ou botão que usou e não deixou apertado."""
+        return {control: at for control, at in self._changed.items() if control not in self._kept}
+
+    def let_go(self, holding) -> None:
+        """Solta o que o macro deixou apertado para a pessoa continuar, se ela já não segura."""
+        while self._kept:
+            control, event = self._kept.popitem()
+            if not holding(control):
+                self._output.send(replace(event, pressed=False), relative=True)
 
     def wait(self, timeout=None) -> None:
         with self._lock:
@@ -155,6 +169,7 @@ class Player:
              intro: tuple[Event, ...], intro_speed: float) -> None:
         error = None
         self._changed.clear()
+        self._kept.clear()
         self._prepared.clear()
         try:
             prioritize(True)
@@ -193,12 +208,12 @@ class Player:
                     self.position = (index, repetition)
                     if self._on_progress is not None:
                         self._on_progress(cycle)
-                    started = self._play_cycle(events, speed, started, deadline)
+                    started = self._play_cycle(events, speed, started, deadline, self._keep)
                     self._wait_until(min(started, deadline))
             cycle += 1
 
     def _play_cycle(
-        self, events: tuple[Event, ...], speed: float, started: float, deadline: float
+        self, events: tuple[Event, ...], speed: float, started: float, deadline: float, keep=None
     ) -> float:
         """Toca uma vez e devolve a hora marcada para o ciclo seguinte."""
         source = id(events), speed
@@ -366,6 +381,12 @@ class Player:
             for control, event in reversed(held.items()):
                 if error is None and control in self._changed:  # não espera se parou ou se o tempo acabou
                     self._wait_until(min(self._changed[control] + _FRAME_SECONDS, deadline))
+                if keep is not None:
+                    if error is None and not self._cancel.is_set() and keep(control):
+                        self._kept[control] = event
+                        continue
+                    if turned_at is not None:  # reposicionar o cursor giraria a câmera
+                        event = replace(event, locked=True)
                 event = replace(event, pressed=False)
                 if event.kind == "button":
                     event = replace(event, x=position[0], y=position[1])

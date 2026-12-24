@@ -331,8 +331,6 @@ class Editor(QWidget):
         self.section_button.setToolTip(tip(
             "O macro toca até o início do trecho, e daí em diante você grava de novo"))
         self.section_button.clicked.connect(lambda: self._record_section())
-        self.section_text = label(role="muted", size=12)
-        self.section_text.setWordWrap(True)
         self.list.selectionModel().selectionChanged.connect(self._selection_changed)
 
         header = QHBoxLayout()
@@ -348,8 +346,7 @@ class Editor(QWidget):
             button.setFont(style.font())
             button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             section.addWidget(button)
-        section.addSpacing(4)
-        section.addWidget(self.section_text, 1)
+        section.addStretch()
         hint = QHBoxLayout()
         hint.setContentsMargins(20, 8, 20, 4)
         hint.addWidget(self.caption)
@@ -418,18 +415,17 @@ class Editor(QWidget):
         if row < 0:
             self.timeline.mark = None
             self.list.clearSelection()
-            self._show_section()
+            self._show_caption()
         else:
             self.list.setCurrentIndex(self.model.index(row))
 
     def _selection_changed(self) -> None:
         self.timeline.select(self.list.selected_rows())
         self._show_caption()
-        self._show_section()
 
     def _marked(self) -> None:
         self.list.clearSelection()
-        self._show_section()
+        self._show_caption()
 
     def _section(self) -> tuple[float, float] | None:
         """O que foi marcado na régua ou, sem isso, o que as ações escolhidas ocupam."""
@@ -438,21 +434,6 @@ class Editor(QWidget):
             return self.timeline.mark
         return min(a.start for a in chosen), max(a.end for a in chosen)
 
-    def _show_section(self) -> None:
-        section = self._section()
-        start, end = section or (0.0, 0.0)
-        long = end - start >= SHORTEST_SECONDS
-        self.play_button.setEnabled(section is not None and start < self._events[-1].t)
-        self.section_button.setEnabled(long)
-        if section is None:
-            text = "Arraste na régua para marcar um trecho" if self._events else ""
-        elif long:
-            text = (f"De {format_time(start, tenths=True)} a {format_time(end, tenths=True)} "
-                    f"({format_seconds(end - start)})")
-        else:
-            text = f"Em {format_time(start, tenths=True)}. Arraste na régua para marcar um trecho"
-        self.section_text.setText(text)
-
     def _play_from(self) -> None:
         start, _ = self._section()
         self.controller.play_from(start)
@@ -460,7 +441,7 @@ class Editor(QWidget):
     def _record_section(self) -> None:
         start, end = self._section()
         self.controller.record_section(
-            start, end, lambda events, stop: self._put_section(events, start, stop))
+            start, end, tuple(self.list.selected_rows()), lambda events, stop: self._put_section(events, start, stop))
 
     def _put_section(self, events: list[Event], start: float, end: float) -> None:
         def first(timeline: Timeline) -> int:
@@ -540,17 +521,27 @@ class Editor(QWidget):
         if index.isValid():
             self.list.setCurrentIndex(index)
         self._show_caption()
-        self._show_section()
 
     def _show_caption(self) -> None:
         count = self.model.rowCount()
         chosen = sum(part.height() for part in self.list.selectionModel().selection())
+        section = self._section()
+        start, end = section or (0.0, 0.0)
+        long = end - start >= SHORTEST_SECONDS
+        self.play_button.setEnabled(section is not None and start < self._events[-1].t)
+        self.section_button.setEnabled(long)
         if not count:
             text = "O perfil ficou vazio. Desfazer traz as ações de volta"
         elif chosen > 1:
             text = f"{chosen:,} ações selecionadas. Delete apaga todas".replace(",", ".")
+        elif chosen:
+            text = "Arraste o bloco para mudar o momento, ou a borda direita para a duração"
+        elif long:
+            text = (f"Trecho de {format_time(start, tenths=True)} a {format_time(end, tenths=True)} "
+                    f"({format_seconds(end - start)})")
+        elif section is not None:
+            text = f"Ponto em {format_time(start, tenths=True)}"
         else:
             total = f"{count:,}".replace(",", ".")
-            text = (f"{total} {'ação' if count == 1 else 'ações'}. "
-                    "Arraste um bloco para mudar o momento, ou a borda direita para a duração")
+            text = f"{total} {'ação' if count == 1 else 'ações'}. Marque um trecho na régua"
         self.caption.setText(text)

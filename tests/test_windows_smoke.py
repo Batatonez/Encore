@@ -18,6 +18,9 @@ else:
 InputHub, Output = inputs.InputHub, inputs.Output
 from encore.model import Event, Playback
 from encore.player import Player
+from encore.recorder import Recorder
+from encore.ui.controller import Controller, State
+from test_ui import FakeStore, app, profile  # noqa: F401 (fixture)
 
 
 requires_windows = pytest.mark.skipif(sys.platform != "win32", reason="requires Windows hooks and SendInput")
@@ -338,3 +341,105 @@ def test_print_screen_uses_fixed_extended_scan():
         pytest.fail(f"MapVirtualKey foi chamado para o VK {vk}")
 
     assert inputs._windows_scan(inputs.VK.SNAPSHOT, unexpected_mapping) == (0x37, True)
+
+
+TAG = 0x454E43  # marca a entrada do teste que conta como física
+_PHYSICAL = {"w": 0x57, "f8": 0x77, "f10": 0x79, "right": 0x02}  # VK
+
+
+def _physical(name, pressed):
+    """Entrada real do Windows que o hub marcado abaixo aceita como sendo da pessoa."""
+    if name == "right":
+        packet = inputs.INPUT(type=inputs.INPUT.MOUSE, value=inputs.INPUT_union(
+            mi=inputs.MOUSEINPUT(dwFlags=0x0008 if pressed else 0x0010, dwExtraInfo=TAG)))
+    else:
+        packet = inputs.INPUT(type=inputs.INPUT.KEYBOARD, value=inputs.INPUT_union(
+            ki=inputs.KEYBDINPUT(wVk=_PHYSICAL[name], dwFlags=0 if pressed else 2, dwExtraInfo=TAG)))
+    assert inputs.SendInput(1, ctypes.byref(packet), ctypes.sizeof(packet)) == 1
+
+
+def _is_down(name):
+    return inputs._windows_key_is_down(_PHYSICAL[name])
+
+
+def _tagged_hub(on_event, on_hotkey):
+    hub = InputHub(on_event, on_hotkey)
+    on_hook, on_raw_key = hub._on_hook, hub._on_raw_key
+
+    def hooked(message, data):
+        if data.dwExtraInfo == TAG:
+            data.flags &= ~0x03
+        on_hook(message, data)
+
+    def raw_key(packet):
+        if packet.extra_info == TAG:
+            packet.header.device = 1
+        on_raw_key(packet)
+
+    hub._on_hook, hub._on_raw_key = hooked, raw_key
+    return hub
+
+
+@requires_windows
+@pytest.mark.parametrize("stop, phase, holding", [
+    ("f8", State.RECORDING, True), ("f10", State.RECORDING, True), ("f10", State.PLAYING, True),
+    ("f8", State.RECORDING, False), ("f10", State.RECORDING, False)])
+def test_taking_over_from_the_macro_leaves_nothing_pressed(app, mouse_window, stop, phase, holding):  # noqa: F811
+    """O macro segura W; a pessoa já segura W e o botão direito quando chega a vez dela, ou nada."""
+    _, (x, y) = mouse_window
+    original = _cursor_position()
+    macro = [Event(0.1, "key", key="vk:87", pressed=True), Event(1.5, "key", key="vk:87"),
+             Event(2, "wait")]
+    store = FakeStore([profile(1, "Farm", events=macro)])
+    store.settings.countdown = 0
+    results, notices = [], []
+    control = Controller(store, Recorder(), _tagged_hub, lambda on_progress, on_finish: Player(
+        Output(), on_progress, on_finish, ready=inputs.modifiers_released))
+    control.notice.connect(lambda text, error: notices.append(text))
+
+    def reaches(predicate, timeout=3):
+        def check():
+            app.processEvents()
+            return predicate()
+
+        assert _eventually(check, timeout), (control.state, notices)
+
+    try:
+        Output().send(Event(0, "move", x=x, y=y))
+        control.start()
+        control.record_section(1, 1.2, (), lambda events, end: results.append(events))
+        assert control.state is State.PLAYING, notices
+        reaches(lambda: _is_down("w"))  # o macro apertou
+        if holding:
+            _physical("w", True)
+            _physical("right", True)
+            reaches(lambda: control.recorder.holding(("key", "vk:87"))
+                    and control.recorder.holding(("button", "right")))
+        reaches(lambda: control.state is phase)
+        if phase is State.RECORDING:
+            assert (_is_down("w"), _is_down("right")) == (holding, holding)
+        if not holding:
+            _physical("w", True)
+            reaches(lambda: control.recorder.holding(("key", "vk:87")))
+        if stop == "f8":
+            _physical("w", False)
+            reaches(lambda: not control.recorder.holding(("key", "vk:87")))
+        _physical(stop, True)
+        _physical(stop, False)
+        reaches(lambda: control.state is State.IDLE)
+        if stop == "f8":
+            assert not _is_down("w") and _is_down("right") is holding
+            events, = results
+            assert [e.pressed for e in events if e.key] == [True, False] * (2 if holding else 3)
+            assert [e.t for e in events if e.button and e.pressed] == ([1] if holding else [])
+        else:
+            assert results == [] and control.current.events == macro
+        _physical("w", False)
+        _physical("right", False)
+        assert _eventually(lambda: not _is_down("w") and not _is_down("right"))
+    finally:
+        for name in _PHYSICAL:
+            if _is_down(name):
+                _physical(name, False)
+        control.shutdown()
+        Output().send(Event(0, "move", x=original[0], y=original[1]))

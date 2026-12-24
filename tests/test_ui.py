@@ -142,7 +142,7 @@ class FakePlayer:
         self.playing = None
         self.calls = []
 
-    def play(self, events, playback, start_profile=None, steps=()):
+    def play(self, events, playback, start_profile=None, steps=(), keep=None):
         self.calls.append("play")
         self.steps = steps
         self.position = (0, 1)
@@ -163,8 +163,10 @@ class FakePlayer:
         self.playing = None
         run_in_thread(self.on_finish, error)
 
-    def press(self, event):
-        self.calls.append(event)
+    released = {}
+
+    def let_go(self, holding):
+        self.calls.append("let_go")
 
     def wait(self, timeout=None):
         assert threading.current_thread() is threading.main_thread()

@@ -1,7 +1,6 @@
 """Tocar de um ponto e regravar um trecho: a conta dos eventos e o caminho inteiro pela tela."""
 
 import random
-import time
 from dataclasses import replace
 
 import pytest
@@ -79,10 +78,10 @@ def test_key_across_the_whole_section_follows_who_was_holding_it():
     assert presses(new, W) == [(1, True), (4, False), (5, True), (7, False)]
     assert not presses(new, "r") and presses(new, "q") == [(4.5, True), (4.6, False)]
     # Segurou o tempo todo: continua sem soltar.
-    new = with_section(WALK, 4, 6, [key(0, W), end(1)])
+    new = with_section(WALK, 4, 6, [key(0, W), end(1)], {("key", W)})
     assert presses(new, W) == [(1, True), (7, False)]
     # Já veio segurando e soltou no meio.
-    new = with_section(WALK, 4, 6, [key(0, W), key(0.5, W, False), end(1)])
+    new = with_section(WALK, 4, 6, [key(0, W), key(0.5, W, False), end(1)], {("key", W)})
     assert presses(new, W) == [(1, True), (4.5, False), (5, True), (7, False)]
 
 
@@ -168,7 +167,13 @@ def test_random_sections_never_leave_keys_held_or_time_out_of_order():
         start, stop = sorted(rng.choice([rng.uniform(0, 10), rng.randrange(11)]) for _ in range(2))
         if stop - start < 0.05:
             continue
-        result = with_section(events, start, stop, new)
+        inherited = {("key", "a"), ("button", "right")} if rng.random() < 0.5 else set()
+        new = [*(replace(button(0, "right") if kind == "button" else key(0, name))
+                 for kind, name in sorted(inherited)), *new]
+        for n, e in reversed(list(enumerate(new))):  # um botão não é apertado duas vezes
+            if e.kind == "button" and e.pressed and ("button", e.button) in held_at_end(new[:n]):
+                del new[n]
+        result = with_section(events, start, stop, new, inherited)
         check_repeats(result)
         assert result[-1].t == pytest.approx(10 - (stop - start) + new[-1].t)
         # Antes do trecho nada muda, e o que vem depois começa com o mesmo apertado.
@@ -208,7 +213,7 @@ def start_section(editor, start=4, stop=6):  # noqa: F811
     editor.timeline.set_mark(start, stop)
     QTest.mouseClick(editor.section_button, LEFT)
     control = editor.controller
-    assert control.state is State.COUNTDOWN and not control.recorder.active
+    assert control.state is State.COUNTDOWN
     skip_countdown(control)
     assert control.state is State.PLAYING
 
@@ -228,13 +233,12 @@ def test_section_is_recorded_replaced_and_undone(editor, window, control, clock)
     assert control.player.playing == [*WALK[:3], end(4)]
     assert control.player.playback == Playback() and control.turn_left == 4
     assert not window.expanded and "Sua vez em 4 s" in window.turn_bar.text()
-    assert control.hub.hotkeys == ["f8"] and "start_motion" not in control.hub.calls
+    assert control.hub.hotkeys == ["f8"] and control.hub.calls[-1] == "start_motion"
     run_in_thread(control.hub.on_event, key(0, "x"))  # apertou e soltou antes da vez: não conta
     run_in_thread(control.hub.on_event, key(0, "x", False))
     run_in_thread(control.hub.on_event, key(0, W))
     their_turn(control)
     assert beeps == [1] and "Sua vez: faça" in window.turn_bar.text()
-    assert key(0, W) in control.player.calls  # o jogo continua vendo a tecla que o macro soltou
     for event in (*tap(1, "q"), key(2.5, W, False)):
         feed(control, clock, event)
     clock[0] = 103.0
@@ -268,7 +272,7 @@ def test_cancelling_in_any_phase_changes_nothing(editor, window, control, clock,
     control.hub.press(key_name)
     settle()
     assert control.state is State.IDLE and control.current.events is original
-    assert not control.recorder.active and not control._listen_later.isActive()
+    assert not control.recorder.active and control.hub.calls[-1] == "stop_motion"
     assert not control.from_editor and window.expanded
     assert set(control.hub.hotkeys) >= {"f8", "f9", "f7"}
     assert not editor.undo_button.isEnabled()
@@ -307,7 +311,7 @@ def test_failures_change_nothing(editor, control, clock, monkeypatch):  # noqa: 
         raise OSError("ainda encerrando")
 
     monkeypatch.setattr(control.hub, "start_motion", fail)
-    editor.timeline.set_mark(1, 3)  # perto do início: ouve o mouse antes de tocar
+    editor.timeline.set_mark(1, 3)
     editor.section_button.click()
     skip_countdown(control)
     assert control.state is State.IDLE and control.current.events is original
@@ -397,7 +401,7 @@ def test_marking_on_the_ruler(editor):  # noqa: F811
 
     drag(6, 4)
     assert view.mark == pytest.approx((4, 6), abs=0.03)
-    assert editor.section_text.text().startswith("De 0:0") and editor.section_button.isEnabled()
+    assert editor.caption.text().startswith("Trecho de 0:0") and editor.section_button.isEnabled()
     drag(6, 7)  # a ponta do trecho se ajusta
     assert view.mark == pytest.approx((4, 7), abs=0.03)
     QTest.mouseClick(view, LEFT, pos=QPoint(round(view._x(2)), 15))
@@ -412,33 +416,215 @@ def test_sequence_and_empty_profile_do_not_offer_it(window, control):  # noqa: F
     assert not window.edit_button.isVisibleTo(window)
     for _ in range(2):
         control.play_from(0)
-        control.record_section(0, 1, None)
+        control.record_section(0, 1, (), None)
         assert control.state is State.IDLE and control.player.calls == []
         control.new_profile()
 
 
-def test_section_with_the_real_player(editor, control):  # noqa: F811
-    """O macro toca só até o trecho, solta tudo, e nesse instante a gravação já está valendo."""
-    sent = []
+class SlowOutput:
+    """Anota o que o macro manda e o que o sistema vê apertado, contando também a pessoa."""
 
-    class Output:
-        def send(self, event, relative=False):
-            sent.append((time.perf_counter(), event))
+    def __init__(self):
+        self.sent, self.down = [], set()
 
+    def send(self, event, relative=False):
+        self.sent.append((event, relative))
+        self.see(event)
+
+    def see(self, event):
+        if event.kind in ("key", "button"):
+            (self.down.add if event.pressed else self.down.discard)((event.kind, event.key or event.button))
+
+
+@pytest.fixture
+def real(control):  # noqa: F811
+    """Player e gravador de verdade; `person` é a entrada física, que o sistema vê antes do Encore."""
+    output = SlowOutput()
     control.settings.countdown = 0
     control.recorder = Recorder()
-    control.player = Player(Output(), control._player_progress, control._player_finished)
-    load(editor, [key(0.1, W), key(0.6, W, False), *tap(0.8), end(1)])
-    editor.timeline.set_mark(0.3, 0.7)
-    editor.section_button.click()
-    run_in_thread(control.hub.on_event, key(0, W))
+    control.player = Player(output, control._player_progress, control._player_finished)
+
+    def person(event, late=0.0):
+        output.see(event)
+        run_in_thread(control.hub.on_event, replace(event, t=late))
+
+    control.output, control.person = output, person
+    return control
+
+
+def wait_turn(control):  # noqa: F811
     while control.state is State.PLAYING:
         QTest.qWait(5)
-    assert [(e.key, e.pressed) for _, e in sent] == [(W, True), (W, False), (W, True)]
-    assert sent[1][0] - sent[0][0] == pytest.approx(0.2, abs=0.03)
-    QTest.qWait(200)
-    run_in_thread(control.hub.on_event, key(0, W, False))
-    control.hub.press("f8")
+    assert control.state is State.RECORDING
+
+
+def begin(editor, events, start, stop):  # noqa: F811
+    load(editor, events)
+    editor.timeline.set_mark(start, stop)
+    editor.section_button.click()
+
+
+RIGHT = ("button", "right")
+HELD = [key(0.05, W), key(0.6, W, False), *tap(0.8), end(1)]
+
+
+@pytest.mark.parametrize("stop", ["f8", "f10"])
+def test_what_both_hold_goes_on_without_a_gap(editor, real, stop):  # noqa: F811
+    begin(editor, HELD, 0.3, 0.7)
+    real.person(key(0, W))
+    real.person(button(0, "right"))
+    wait_turn(real)
+    assert [(e.key, e.pressed) for e, _ in real.output.sent] == [(W, True)]  # não soltou nem reapertou
+    assert real.output.down == {("key", W), RIGHT}
+    QTest.qWait(100)
+    real.person(key(0, W, False))
+    real.hub.press(stop)
     settle()
-    check(control.current.events)
-    assert [pressed for _, pressed in presses(control.current.events, W)] == [True, False]
+    assert real.output.down == {RIGHT}  # só o que a pessoa ainda segura
+    if stop == "f8":
+        events = real.current.events
+        check(events)
+        assert [pressed for _, pressed in presses(events, W)] == [True, False]
+        assert presses(events, "right")[0] == (0.3, True)
+
+
+def test_held_before_the_countdown_ends_counts(editor, real):  # noqa: F811
+    real.settings.countdown = 3
+    begin(editor, HELD, 0.3, 0.7)
+    assert real.state is State.COUNTDOWN
+    real.person(button(0, "right"))
+    skip_countdown(real)
+    wait_turn(real)
+    assert real._inherited == {RIGHT}
+    real.hub.press("f8")
+    settle()
+    assert [t for t, _ in presses(real.current.events, "right")][0] == 0.3
+
+
+def test_what_the_macro_let_go_later_does_not_count_until_pressed_again(editor, real):  # noqa: F811
+    """O jogo vê solta a tecla que o macro soltou por último, mesmo com o dedo da pessoa nela."""
+    begin(editor, [key(0.1, W), key(0.2, W, False), *tap(0.8), end(1)], 0.4, 0.7)
+    real.person(key(0, W))
+    wait_turn(real)
+    assert real._inherited == set() and real.output.down == set()
+    QTest.qWait(50)
+    real.person(key(0, W))  # repetição automática
+    real.hub.press("f8")
+    settle()
+    assert presses(real.current.events, W)[2][0] >= 0.44
+
+
+def test_emergency_right_after_the_macro_part_leaves_nothing_pressed(editor, real):  # noqa: F811
+    original = list(HELD)
+    begin(editor, original, 0.3, 0.7)
+    real.person(key(0, "shift_l"))
+    real.person(key(0, W))
+    finished = real.player._on_finish
+
+    def cancel_first(error):
+        real.person(key(0, W, False))
+        run_in_thread(real._hub_hotkey, "f10")
+        finished(error)
+
+    real.player._on_finish = cancel_first
+    while real.state is State.PLAYING:
+        QTest.qWait(5)
+    settle()
+    assert real.output.down == {("key", "shift_l")} and real.current.events is original
+
+
+def test_release_that_arrives_late_is_not_lost():
+    now = [100.0]
+    recorder = Recorder(clock=lambda: now[0])
+    recorder.start()
+    recorder.feed(key(0, W))
+    now[0] = 101.0
+    inherited = recorder.take_over({})
+    now[0] = 101.001
+    recorder.feed(key(0.003, W, False))
+    now[0] = 102.0
+    recorder.feed(key(0, "q"))
+    now[0] = 103.0
+    new = recorder.stop()
+    assert not recorder.holding(("key", W))
+    assert presses(with_section(WALK, 4, 6, new, inherited), W) == [
+        (1, True), (4, False), (6, True), (8, False)]
+
+
+def test_macro_press_the_person_already_released_is_let_go():
+    """A pessoa soltou sem o Encore saber ainda, e o macro apertou de novo depois disso."""
+    output = SlowOutput()
+    player = Player(output)
+    player.play([key(0, W), key(0, SHIFT_KEY), end(0.05)], Playback(), keep=lambda control: True)
+    player.wait(2)
+    assert output.down == {("key", W), ("key", SHIFT_KEY)} and player.released == {}
+    player.let_go(lambda control: control == ("key", SHIFT_KEY))
+    assert output.down == {("key", SHIFT_KEY)}
+
+
+def test_emergency_while_the_recording_is_closing_saves_nothing(editor, real, monkeypatch):  # noqa: F811
+    original = list(HELD)
+    begin(editor, original, 0.3, 0.7)
+    wait_turn(real)
+    real.person(key(0, "q"))
+    monkeypatch.setattr(real.hub, "stop_motion", lambda: run_in_thread(real._hub_hotkey, "f10"))
+    real.hub.press("f8")
+    settle()
+    assert real.current.events is original and "cancelada" in real.notices[-1][0]
+
+
+@pytest.mark.parametrize("by_mark", [True, False])
+def test_recording_a_turn_again_replaces_its_last_movement(editor, real, by_mark):  # noqa: F811
+    events = [turn(0.1, 8), turn(0.2, 75), *tap(1), end(2)]
+    load(editor, events)
+    if by_mark:
+        editor.timeline.set_mark(0.1, 0.2)
+    else:
+        editor.list.setCurrentIndex(editor.model.index(0))
+    editor.section_button.click()
+    wait_turn(real)
+    real.person(turn(0, 20))
+    QTest.qWait(30)
+    real.hub.press("f8")
+    settle()
+    assert [e.dx for e in real.current.events if e.kind == "relative"] == [20]
+
+
+def test_what_starts_where_the_section_ends_stays():
+    events = [*tap(0), turn(2, 8), turn(2.1, 75), Event(3, "scroll", dy=1), end(4)]
+    new = [key(0.5, "q"), key(0.6, "q", False), end(1)]
+    assert [e.dx for e in with_section(events, 0.1, 2, new) if e.kind == "relative"] == [8, 75]
+    scroll = next(a.id for a in Timeline(events).actions if a.kind == "scroll")
+    assert any(e.kind == "scroll" for e in with_section(events, 2, 3, new))
+    assert not any(e.kind == "scroll" for e in with_section(events, 2, 3, new, chosen=(scroll,)))
+
+
+def test_macro_part_releases_the_camera_button_without_moving_the_cursor(editor, real):  # noqa: F811
+    begin(editor, [replace(button(0.05, "right"), locked=False), turn(0.1), turn(0.4),
+                   button(0.5, "right", False), end(1)], 0.3, 0.6)
+    wait_turn(real)
+    released, relative = real.output.sent[-1]
+    assert (released.button, released.pressed, relative) == ("right", False, True)
+
+
+def test_new_click_soon_after_taking_over_is_a_new_click():
+    events = [button(1, "right", x=10), button(5, "right", False, x=10), end(6)]
+    new = with_section(events, 2, 3, [button(0.04, "right", x=350), button(0.5, "right", False, x=350), end(1)])
+    assert [(e.t, e.x, e.pressed) for e in new if e.button] == [
+        (1, 10, True), (2, 10, False), (2.04, 350, True), (2.5, 350, False), (3, 10, True), (5, 10, False)]
+
+
+def test_failure_to_let_go_cancels_and_warns(editor, real):  # noqa: F811
+    original = list(HELD)
+    begin(editor, original, 0.3, 0.7)
+    real.person(key(0, W))
+    wait_turn(real)
+    real.person(key(0, W, False))
+
+    def refuse(event, relative=False):
+        raise OSError("o Windows recusou a entrada")
+
+    real.output.send = refuse
+    real.hub.press("f8")
+    settle()
+    assert real.current.events is original and "recusou" in real.notices[-1][0]
