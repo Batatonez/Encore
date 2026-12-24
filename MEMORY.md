@@ -21,3 +21,4 @@ Entradas curtas e datadas (AAAA-MM-DD), a mais recente no fim. Atualize quando u
 - 2026-12-23: usuário pediu logo nova para o app e o exe. Três modelos criam 4 cada, o `gpt-6.3-astra` julga sem saber o autor e o usuário escolhe entre as 5 melhores.
 - 2026-12-24: usuário não gostou das 5 logos nem da paleta grafite, âmbar e vermelho. Recebeu 5 identidades novas (Cobrinha, Fliperama, Arara, Sapo, Bloco) para escolher.
 - 2026-12-24: teste do usuário no Blox Fruits (Roblox): o clique só fazia efeito uns 4 s depois. Hipótese: o jogo só processa o clique quando o mouse se mexe. Correção: 1 px e volta em cada clique. Falta o usuário confirmar no jogo.
+- 2026-12-24: usuário recusou as 5 identidades: não quer animais nem fundo colorido. Escolheu preto e branco (vermelho só no gravar) e logo de símbolo abstrato.

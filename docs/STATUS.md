@@ -13,7 +13,7 @@ Memória entre sessões. Uma sessão nova lê este arquivo e o `MEMORY.md` antes
 
 ## Próximo passo
 
-- Usuário confirmar a correção do clique no Roblox e escolher a identidade; aplicar a paleta e a logo (arquivos em `.orchestrator/identidade/`, fora do git); depois, merge da `v1` na `main`.
+- Usuário confirmar a correção do clique no Roblox e escolher a logo abstrata (candidatas em `.orchestrator/logos2/`, fora do git); aplicar no app e no exe; depois, merge da `v1` na `main`.
 
 ## Pendências
 
