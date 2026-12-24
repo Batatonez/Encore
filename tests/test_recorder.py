@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 
@@ -411,3 +412,61 @@ def test_stop_by_mouse_keeps_the_final_pause_and_a_click_that_was_not_the_stop()
     assert [event.kind for event in scrolled] == ["button", "button", "scroll", "wait"]
     old = record((1, click[0]), (1, click[1]), (5, key))
     assert [event.kind for event in old] == ["button", "button", "key", "wait"]
+
+
+@pytest.mark.parametrize("kind", ["button", "scroll"])
+def test_click_after_the_menu_frees_the_cursor_is_not_locked(kind):
+    now = [0.0]
+    recorder = Recorder(clock=lambda: now[0])
+    recorder.start()
+    for _ in range(50):
+        now[0] += 0.008
+        recorder.feed(Event(0, "relative", x=400, y=300, dx=3, pressed=True))
+    now[0] += 0.1
+    recorder.feed(Event(0, "key", key="esc", pressed=True))
+    recorder.feed(Event(0, "key", key="esc"))
+    now[0] += 0.1
+    # O menu recolocou o cursor sozinho: nenhum movimento físico veio antes.
+    event = Event(0, kind, x=700, y=200, locked=False, **(
+        {"button": "left", "pressed": True} if kind == "button" else {"dy": 1}))
+    recorder.feed(event)
+    events = recorder.stop()
+    assert [e.locked for e in events if e.kind == kind] == [False]
+    assert total(events) == [150, 0]
+
+
+def test_turns_8ms_apart_are_never_grouped():
+    """O tamanho de cada pacote decide a aceleração do ponteiro no jogo que gira pelo cursor."""
+    now = [0.0]
+    recorder = Recorder(clock=lambda: now[0])
+    recorder.start()
+    turns = [(-4 if index // 25 % 2 else 7, 1) for index in range(100)]
+    for index, (dx, dy) in enumerate(turns):
+        now[0] = index * 0.008 + (0.004 if index % 3 == 1 else 0)  # com 4 ms de tremida
+        recorder.feed(Event(0, "relative", dx=dx, dy=dy, pressed=True))
+    assert [(event.dx, event.dy) for event in recorder.stop() if event.kind == "relative"] == turns
+
+
+def test_stop_hotkey_cuts_when_it_was_pressed_not_when_it_was_handled(monkeypatch):
+    from encore.ui import controller
+    now = [10.0]
+    recorder = Recorder(clock=lambda: now[0])
+    recorder.start()
+    recorder.feed(Event(0, "key", key="vk:87", pressed=True))
+    now[0] = 12.3
+    monkeypatch.setattr(controller.time, "perf_counter", lambda: now[0])
+    app = Mock(recorder=recorder)
+    app.settings.stop_hotkey, app.settings.record_hotkey = "f9", "f8"
+    controller.Controller._hub_hotkey(app, "f8", 0.3)
+    now[0] = 12.5
+    assert recorder.stop()[-1] == Event(pytest.approx(2.0), "wait")
+
+
+def test_capture_problem_is_shown_even_when_nothing_was_recorded():
+    from encore.ui.controller import Controller
+    app = Mock()
+    app.hub.stop_motion.return_value = "Os atalhos pararam"
+    app.recorder.stop.return_value = []
+    app._target.events = []
+    Controller._finish_recording(app, False)
+    assert app.notice.emit.call_args.args == ("Os atalhos pararam", True)

@@ -238,12 +238,12 @@ class Controller(QObject):
             if self.recorder.feed(event) == MAX_EVENTS:
                 self._limit_reached.emit()
 
-    def _hub_hotkey(self, combo: str) -> None:
+    def _hub_hotkey(self, combo: str, late: float = 0) -> None:
         if combo == self.settings.stop_hotkey:
             self._stops_pressed += 1
             self.player.stop()  # só sinaliza; não espera a interface
         if self.recorder.active and combo in (self.settings.stop_hotkey, self.settings.record_hotkey):
-            self.recorder.cut = time.perf_counter(), combo
+            self.recorder.cut = time.perf_counter() - late, combo
         self._hotkey_pressed.emit(combo)
 
     def _player_progress(self, cycle: int) -> None:
@@ -467,11 +467,11 @@ class Controller(QObject):
                                  f"{sequence.name} não mudou", False)
             self._save_soon(target)
             self.save_pending()
-            if problem:
-                self.notice.emit(problem, True)
         else:
             kept = ". O macro anterior continua salvo" if target.events else ""
             self.notice.emit(f"Nada foi gravado{kept}", False)
+        if problem:
+            self.notice.emit(problem, True)
         self.changed.emit()
 
     @property
@@ -670,8 +670,8 @@ class Controller(QObject):
             self.notice.emit("Pare o que está em andamento antes de importar", False)
             return
         self.cancel_capture()
-        # Ler um arquivo grande prende o Python, e o Windows desliga em silêncio o hook
-        # que demora a responder. Sem hook durante a leitura, não há o que desligar.
+        # Ler um arquivo grande prende o Python. Sem captura durante a leitura, um atalho
+        # apertado nesse meio não fica na fila para disparar depois.
         listening = self._hub_ok
         if listening:
             self.hub.stop()

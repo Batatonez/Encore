@@ -247,8 +247,10 @@ class _RawInput:
         return self._registered
 
     def stop(self):
+        """Espera a fila acabar. Devolve False se a thread não terminou a tempo."""
         _raw32.PostThreadMessageW(self._thread.native_id, 0x0012, 0, 0)  # WM_QUIT
         self._thread.join(2)
+        return not self._thread.is_alive()
 
     def register(self):
         """Cada dispositivo tem um destino só no processo: registrar aqui tira de onde estava."""
@@ -449,6 +451,8 @@ class InputHub:
     """Ouve os atalhos sempre e o mouse só enquanto grava.
 
     Em `on_event`, o `t` do evento é o atraso já percebido na entrega, quase sempre zero.
+    `on_hotkey` recebe a combinação e esse mesmo atraso. No clique e na rolagem, `locked`
+    diz se a área do cursor estava mínima.
     """
 
     def __init__(self, on_event, on_hotkey):
@@ -505,14 +509,21 @@ class InputHub:
 
     def stop_motion(self) -> str:
         """Devolve o problema que houve na captura do mouse, se houver."""
-        raw, self._raw = self._raw, None
-        if raw is None:
+        if self._raw is None:
             return ""
-        if self._keys is not None:
-            self._keys.register()  # antes, para nenhuma tecla ficar sem dono
-        raw.stop()
+        returned = self._keys is None or self._keys.register()  # antes, para nenhuma tecla ficar sem dono
+        # A thread ainda usa self._raw enquanto esvazia a fila.
+        finished = self._raw.stop()
+        self._raw = None
         prioritize(False)
-        if self._hook_failed or self._clicks < 0:
+        if not returned and not self._keys.register():
+            self._keys.stop()
+            self._keys = None
+            try:
+                self.start()
+            except OSError:
+                return "O Windows não devolveu o teclado ao Encore. Os atalhos pararam: feche e abra o app"
+        if self._hook_failed or self._clicks < 0 or not finished:
             return "O Windows deixou de entregar parte do mouse nesta gravação. Confira o macro ou grave de novo"
         return ""
 
@@ -577,7 +588,8 @@ class InputHub:
         elif self._unhooked >= 10 and now - self._unhooked_since > 0.5:
             self._hook_failed = True
             self._unhooked = 0
-            self._raw.hook_again()
+            if raw := self._raw:  # None se a thread só terminou depois do prazo
+                raw.hook_again()
 
     def _track_move(self, data):
         self._injected_move = bool(data.flags & 0x03)
@@ -602,22 +614,25 @@ class InputHub:
         if button is not None:
             self._clicks += 1
         # O hook passa na frente das teclas que já estavam na fila.
-        self._raw.drain()
+        if raw := self._raw:
+            raw.drain()
         if data.flags & 0x03:
             return
         x, y, late = data.pt.x, data.pt.y, _lateness(data.time)
+        locked = _tiny(_windows_clip())  # o jogo pode ter soltado o cursor sem o mouse andar
         if button is not None:
             name, pressed = button
             if name == "x":
                 name = f"x{data.mouseData >> 16}"
-            self._on_event(Event(late, "button", x=x, y=y, button=name, pressed=pressed))
+            self._on_event(Event(late, "button", x=x, y=y, button=name, pressed=pressed,
+                                 locked=locked))
         elif message in (_WM_MOUSEWHEEL, _WM_MOUSEHWHEEL):
             axis = int(message == _WM_MOUSEWHEEL)
             delta = c_short(data.mouseData >> 16).value
             steps, self._scroll_remainder[axis] = _scroll_steps(self._scroll_remainder[axis], delta)
             if steps:
                 self._on_event(Event(late, "scroll", x=x, y=y, dx=0 if axis else steps,
-                                     dy=steps if axis else 0))
+                                     dy=steps if axis else 0, locked=locked))
 
     def _on_press(self, key, injected=False):
         if not injected:
@@ -675,7 +690,9 @@ class InputHub:
                             self._hidden.add(name)
                             callback = self._on_hotkey
 
-        if callback is not None:
+        if callback is self._on_hotkey:
+            callback(combo, late)
+        elif callback is not None:
             callback(combo)
         else:
             self._on_event(Event(late, "key", key=name, pressed=pressed))

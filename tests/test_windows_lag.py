@@ -60,7 +60,7 @@ def test_real_windows_player_lateness_with_input_hub(mouse_window):
         events[index] = Event(index / 1000, "button", x=point.x, y=point.y, button="left", pressed=True)
         events[index + 40] = Event((index + 40) / 1000, "button", x=point.x, y=point.y, button="left")
 
-    hub = InputHub(lambda event: None, lambda hotkey: None)
+    hub = InputHub(lambda event: None, lambda hotkey, late: None)
     ui_stop = threading.Event()
     ui_thread = threading.Thread(target=_busy_ui_thread, args=(ui_stop,), daemon=True)
     player = Player(TimedOutput(), on_progress=lambda cycle: cycle_started.append(time.perf_counter()))

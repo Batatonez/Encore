@@ -69,7 +69,7 @@ def game():
 def recording():
     """Gravador real em que só o movimento injetado por `inject` conta como físico."""
     recorder = Recorder()
-    hub = inputs.InputHub(recorder.feed, lambda combo: None)
+    hub = inputs.InputHub(recorder.feed, lambda combo, late: None)
     on_hook, on_raw = hub._on_hook, hub._on_raw
 
     def physical_hook(message, data):

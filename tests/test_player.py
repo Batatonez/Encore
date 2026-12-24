@@ -580,7 +580,8 @@ def test_overdue_motion_merges_with_exact_sum_and_never_crosses_actions(monkeypa
                     parts.pop()
                 parts.append((*total, event.x, event.y))
             else:
-                parts.append((*total, event.key, event.pressed))
+                # A soltura alongada até um quadro não segura o giro: a ordem entre os dois pode mudar.
+                parts.append((*(total if event.pressed else ()), event.key, event.pressed))
             previous = event.kind
         return parts, total
 
@@ -737,17 +738,27 @@ def turn_while_walking(stop=2.0):
     return [*events, Event(0.1 + stop, "key", key="w")]
 
 
+def ordered_after(sent, index):
+    return [(at, event) for at, event in sent[index:] if event.kind != "button"]
+
+
 # O giro 40 sai com W apertado; o envio 1 é o próprio W, que só então chega ao jogo.
-@pytest.mark.parametrize("stalls", [{}, {1: 0.2}, {40: 0.3}, {10: 0.05, 62: 0.2, 150: 0.1}])
+@pytest.mark.parametrize("stalls", [{}, {1: 0.2}, {40: 0.3}, {10: 0.05, 55: 0.2, 150: 0.1}])
 def test_walk_lasts_as_recorded_and_turns_stay_with_it_after_any_stall(monkeypatch, stalls):
     events = turn_while_walking()
     sent = FakeTime(monkeypatch, stalls=stalls).play(events)
-    assert [event for _, event in sent] == events  # nada juntado, pulado ou fora de ordem
+
+    def ordered(items):
+        return [event for event in items if event.kind != "button" or event.pressed]
+    # Nada juntado, pulado ou fora de ordem; só a soltura de um clique atrasado sai mais tarde.
+    assert ordered(event for _, event in sent) == ordered(events) and len(sent) == len(events)
+    press, up = (at for at, event in sent if event.kind == "button")
+    assert up - press == pytest.approx(0.08, abs=0.001)
     start = sent[0][0]
     assert sent[-1][0] - start == pytest.approx(2.0, abs=0.001)
     # Passado o engasgo, cada giro volta ao mesmo ponto da caminhada.
     settled = max([*stalls, 0]) + 45
-    for at, event in sent[settled:]:
+    for at, event in ordered_after(sent, settled):
         assert at - start == pytest.approx(event.t - 0.1, abs=0.001)
 
 
@@ -866,3 +877,63 @@ def test_click_nudge_waits_apart_and_never_holds_a_key(monkeypatch):
     assert times["key", False] == pytest.approx(0.102)
     assert [event.pressed for _, event in nudges] == [True, False]
     assert nudges[0][0] == pytest.approx(0.102) and nudges[1][0] == pytest.approx(0.205)
+
+
+@pytest.mark.parametrize("kind, names", [("key", {"key": "e"}), ("button", {"button": "left", "locked": True})])
+def test_late_press_keeps_its_length_without_holding_the_walk(monkeypatch, kind, names):
+    events = [Event(0, "key", key="w", pressed=True), Event(0.1, "relative", dx=1),
+              Event(0.14, kind, pressed=True, **names), Event(0.24, kind, **names),
+              Event(0.25, "key", key="w")]
+    sent = FakeTime(monkeypatch, stalls={2: 0.07}).play(events)
+    at = {(event.kind, event.key, event.pressed): at for at, event in sent}
+    name = names.get("key", "")
+    assert at[kind, name, True] == pytest.approx(0.17)
+    assert at[kind, name, False] == pytest.approx(0.27)
+    assert at["key", "w", False] == pytest.approx(0.25)
+
+
+def test_shortest_tap_does_not_hold_another_release(monkeypatch):
+    events = [Event(0, "key", key="w", pressed=True), Event(0.97, "key", key="a", pressed=True),
+              Event(0.98, "key", key="a"), Event(0.99, "key", key="w")]
+    sent = FakeTime(monkeypatch).play(events)
+    assert [(event.key, event.pressed) for _, event in sent] == [
+        ("w", True), ("a", True), ("w", False), ("a", False)]
+    assert [at for at, _ in sent] == pytest.approx([0, 0.97, 0.99, 0.97 + FRAME])
+
+
+def test_next_press_and_free_cursor_wait_for_the_release_before_them(monkeypatch):
+    tap = [Event(0, "key", key="shift_l", pressed=True), Event(0.01, "key", key="shift_l")]
+    click = [Event(0.1, "button", x=5, button="left", pressed=True), Event(0.11, "button", x=5, button="left")]
+    events = [*tap, Event(0.012, "key", key="e", pressed=True), Event(0.06, "key", key="e"),
+              *click, Event(0.112, "move", x=90), Event(0.2, "scroll", x=90, dy=1)]
+    sent = [event for _, event in FakeTime(monkeypatch).play(events) if event.t != 0.065]
+    assert [event for event in sent if event in events] == events
+
+
+@pytest.mark.parametrize("broken", ["nudge", "place"])
+def test_button_is_released_even_if_the_helper_movement_fails(monkeypatch, broken):
+    finished, ups = [], []
+
+    class Broken(FakeTime):
+        def nudge(self, event):
+            if broken == "nudge":
+                raise OSError("recusado")
+
+        def send(self, event, relative=False):
+            if broken == "place" and event.kind == "button" and not event.pressed and not relative:
+                raise OSError("recusado")
+            super().send(event, relative)
+            ups.append(event.pressed)
+
+    clock = Broken(monkeypatch)
+    clock.player._on_finish = finished.append
+    clock.play([Event(0, "button", button="left", pressed=True)])
+    assert ups == [True, False]
+    assert str(finished[0]) == "recusado"
+
+
+def test_unreleased_button_goes_up_where_the_last_drag_ended(monkeypatch):
+    drag = [Event(0, "button", x=5, button="left", pressed=True), Event(0.1, "button", x=300, button="left")]
+    held = Event(0, "button", x=5, button="right", pressed=True)
+    sent = FakeTime(monkeypatch).play([held, *drag])
+    assert (sent[-1][1].button, sent[-1][1].x) == ("right", 300)

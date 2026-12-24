@@ -33,7 +33,7 @@ def distinct_dummy_keys(monkeypatch):
 @pytest.fixture
 def hub():
     events, hotkeys = [], []
-    return inputs.InputHub(events.append, hotkeys.append), events, hotkeys
+    return inputs.InputHub(events.append, lambda combo, late: hotkeys.append(combo)), events, hotkeys
 
 
 def raw_key(listener, vk, scan=0, pressed=True, extended=False, device=1):
@@ -370,6 +370,7 @@ def test_fractional_scroll_keeps_independent_remainders_and_discards_injected(hu
     listener, events, _ = hub
     listener._raw = Mock()
     monkeypatch.setattr(inputs, "_lateness", lambda tick: 0)
+    monkeypatch.setattr(inputs, "_windows_clip", lambda: (0, 0, 1920, 1080))
     assert inputs._scroll_steps(-90, 150) == (1, 30)
     assert inputs._scroll_steps(0, -30) == (0, -30)
 
@@ -387,7 +388,8 @@ def test_fractional_scroll_keeps_independent_remainders_and_discards_injected(hu
     wheel(0x020A, -30)
     wheel(0x020E, -30)
     wheel(0x020A, -90)
-    assert events == [Event(0, "scroll", x=3, y=7, dx=-1), Event(0, "scroll", x=3, y=7, dy=-1)]
+    assert events == [Event(0, "scroll", x=3, y=7, dx=-1, locked=False),
+                      Event(0, "scroll", x=3, y=7, dy=-1, locked=False)]
 
 
 def test_modifiers_released(monkeypatch):
@@ -596,8 +598,8 @@ def test_hook_buttons_keep_position_and_drain_keys_first(recording_hub):
     raw(0, 0x200)
     hook(0x0201, flags=1)  # injetado
     assert [event for event in events if event.kind == "button"] == [
-        Event(0, "button", x=4, y=5, button="right", pressed=True),
-        Event(0, "button", x=4, y=5, button="x2")]
+        Event(0, "button", x=4, y=5, button="right", pressed=True, locked=False),
+        Event(0, "button", x=4, y=5, button="x2", locked=False)]
     assert [event.kind for event in events] == ["key", "button", "key", "button", "key"]
     assert listener.stop_motion() == ""
 
@@ -646,3 +648,63 @@ def test_refused_input_raises(monkeypatch):
     monkeypatch.setattr(inputs, "sizeof", lambda _: 1, raising=False)
     with pytest.raises(OSError, match="administrador"):
         inputs._send_inputs(1, 2)
+
+
+def test_click_tells_whether_the_cursor_is_still_clipped(recording_hub, monkeypatch):
+    _, events, _, _, hook = recording_hub
+    monkeypatch.setattr(inputs, "_windows_clip", lambda: (4, 5, 5, 6))
+    hook(0x0201)
+    monkeypatch.setattr(inputs, "_windows_clip", lambda: (0, 0, 1920, 1080))
+    hook(0x0202)
+    hook(0x020A, data=120 << 16)
+    assert [event.locked for event in events] == [True, False, False]
+
+
+def test_capture_stays_usable_until_its_thread_ends(recording_hub):
+    listener, events, now, raw, hook = recording_hub
+    capture = listener._raw
+
+    def last_events():
+        hook(0x0201)
+        raw(0, 0x01)
+        for _ in range(20):
+            now[0] += 0.05
+            raw()
+        return True
+
+    capture.stop.side_effect = last_events
+    listener.stop_motion()
+    capture.drain.assert_called_once_with()
+    capture.hook_again.assert_called_once_with()
+    assert events[0].kind == "button"
+    hook(0x0201)  # uma thread que passou do prazo não quebra
+    assert events[-1].kind == "button"
+
+
+def test_capture_thread_that_does_not_end_is_reported(recording_hub):
+    listener = recording_hub[0]
+    listener._raw.stop.return_value = False
+    assert "Confira o macro" in listener.stop_motion()
+
+
+def test_hotkey_carries_how_late_it_arrived(monkeypatch):
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    pressed = []
+    listener = inputs.InputHub(Mock(), lambda *args: pressed.append(args))
+    listener.set_hotkeys(["f8"], emergency="f9")
+    for vk in (119, 120):
+        listener._on_raw_key(SimpleNamespace(vk=vk, scan=0, flags=0, late=0.3, header=SimpleNamespace(device=1)))
+    assert pressed == [("f8", 0.3), ("f9", 0.3)]
+
+
+@pytest.mark.parametrize("retry, restart, warned", [(True, None, False), (False, True, False), (False, False, True)])
+def test_keyboard_that_does_not_come_back_is_restarted_or_reported(recording_hub, monkeypatch, retry, restart, warned):
+    listener = recording_hub[0]
+    keys, fresh = Mock(), Mock()
+    keys.register.side_effect = [False, retry]
+    fresh.start.return_value = restart
+    monkeypatch.setattr(inputs, "_RawInput", Mock(return_value=fresh))
+    listener._keys = keys
+    assert ("atalhos pararam" in listener.stop_motion()) is warned
+    assert listener._keys is (keys if retry else fresh if restart else None)
+    assert keys.stop.called is not retry

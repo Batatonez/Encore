@@ -273,7 +273,7 @@ def test_output_keys_have_expected_real_hook_metadata():
 @requires_windows
 def test_input_hub_ignores_output_injected_key_and_motion():
     events, hotkeys = [], []
-    hub = InputHub(events.append, hotkeys.append)
+    hub = InputHub(events.append, lambda combo, late: hotkeys.append(combo))
     output = Output()
     hub.set_hotkeys(["f8"])
     hub.start()

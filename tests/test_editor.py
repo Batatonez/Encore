@@ -242,7 +242,7 @@ def test_edit_above_the_format_limit_is_refused(editor, control, monkeypatch):  
     control.current.events = events
     editor.close_profile()
     editor.open_profile(control.current)
-    monkeypatch.setattr("encore.ui.editor.MAX_EVENTS", 3)
+    monkeypatch.setattr("encore.ui.editor.MAX_EVENTS", 2)
     QTest.keyClick(retype(editor, 1, "0,1"), Qt.Key.Key_Return)
     settle()
     assert control.current.events is events and not editor.undo_button.isEnabled()

@@ -459,7 +459,10 @@ def _run(scenario, repetitions, script, folder, rates):
         interface = {"PC livre": ["contador"], "interface ocupada": ["ocupada"]}.get(scenario, [])
         host = start("encore_host.py", folder, folder / "encore.json", *interface)
         player = start("fake_game.py", "replay", folder / "roteiro.json", folder / "entrada.json")
-        for child in (*games, host, player):
+        # No jogo que gira pelo cursor, a mesma entrada de novo, sem o Encore, mostra quanto ele varia sozinho.
+        again = [start("fake_game.py", "replay", folder / "roteiro.json", folder / f"de novo{index}.json")
+                 for index in range(2 if scenario == "cursor preso" else 0)]
+        for child in (*games, host, player, *again):
             assert child.answer() == "ready"
         load = []
         if scenario == "PC lotado":
@@ -471,6 +474,9 @@ def _run(scenario, repetitions, script, folder, rates):
         assert player.ask("go") == "done"
         time.sleep(0.3)  # mais que o maior engasgo: os jogos leem tudo antes da próxima volta
         assert host.ask("record") == "IDLE"
+        for child in again:
+            assert child.ask("go") == "done"
+            time.sleep(0.3)
         cpu = host.ask("play")
         assert all(child.process.poll() is None for child in load), "a carga acabou antes da hora"
         for child in load:
@@ -505,6 +511,7 @@ class Result(NamedTuple):
     ideal: Journey
     original: Journey
     played: list
+    turns: int  # pacotes de giro enviados pelo Encore
 
 
 def _measure(scenario, script, folder, rates, show, check, always_turns=False):
@@ -585,7 +592,8 @@ def _measure(scenario, script, folder, rates, show, check, always_turns=False):
     show(scenario, f"entre repetições: melhor {min(errors):.2%}, pior {max(errors):.2%}, diferença "
                    f"{max(errors) - min(errors):.2%}, maior distância entre duas voltas {apart:.2%}; "
                    f"sem voltar ao início, {drifted:.2%} no fim")
-    return Result(seen, changes, sent_at, cycles, recording, ideal, original, played)
+    return Result(seen, changes, sent_at, cycles, recording, ideal, original, played,
+                  sum(kind == "relative" for _, _, kind in log["sent"]))
 
 
 @pytest.mark.parametrize("scenario", ["PC livre", "PC lotado", "interface ocupada"])
@@ -644,7 +652,14 @@ def test_clicks_do_not_turn_a_locked_camera(tmp_path, show):
                   f"{reader}, {moment}: o clique mexeu a câmera até {max(peaks)} e voltou")
     walks = [journey(run.seen[LOCKED]["rows"]["fila"], *moment) for moment in (run.recording, *run.cycles)]
     errors = [error_of(walk, walks[0]) for walk in walks[1:]]
-    # O giro total pelo cursor varia sozinho: o que chega entre ler e recolocar se perde, como no jogo.
+    sources = [_read(tmp_path / f"de novo{index}.json") for index in range(2)]
+    alone = [error_of(journey(run.seen[LOCKED]["rows"]["fila"], source["started"], source["finished"] + 0.2),
+                      walks[0]) for source in sources]
+    show(scenario, f"gira pelo cursor, a mesma entrada de novo sem o Encore: giro {[error.turn for error in alone]}, "
+                   f"posição final {_percents(error.position for error in alone)}")
+    # Pacotes juntados passariam pela aceleração do ponteiro com outro tamanho.
+    show(scenario, f"pacotes de giro enviados pelo Encore: {run.turns} em {len(run.cycles)} voltas, de "
+                   f"{sum(name == 'giro' for _, name, _ in script)} na entrada")
     show(scenario, f"gira pelo cursor: giro {[error.turn for error in errors]}, posição final "
                    f"{_percents(error.position for error in errors)}, contra a gravação no mesmo jogo")
     check.finish()

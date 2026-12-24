@@ -199,6 +199,7 @@ class Player:
         position = (0, 0)
         turned_at = None
         nudge = None  # clique que ainda precisa do movimento de 1 px, e quando
+        releases: dict[tuple[str, str], tuple[float, Event]] = {}  # solturas marcadas e a hora de cada uma
         error = None
 
         def locked(event):
@@ -225,35 +226,83 @@ class Player:
                 self._wait_until(min(at, limit))
                 self._nudge(event)
 
+        def ready(due) -> bool:
+            """Espera a hora; False se a reprodução acabou antes."""
+            finish_click(min(due, deadline))
+            return not self._wait_until(min(due, deadline)) and time.perf_counter() < deadline
+
+        def change(control, event):
+            nonlocal acted, acted_at, clock, position
+            if event.kind == "button":
+                position = event.x, event.y
+            if event.pressed:
+                held[control] = event
+            now = time.perf_counter()
+            sent_at = send(event)
+            self._changed[control] = acted_at = now if sent_at is None else sent_at
+            acted = event.t
+            if not event.pressed:
+                # O toque alongado até um quadro não empurra a ação seguinte.
+                acted_at -= max(0, _FRAME_SECONDS - (event.t - held[control].t) / speed)
+                del held[control]  # só depois de a soltura dar certo
+                if not held:
+                    clock = schedule
+            elif len(held) == 1:
+                clock = max(schedule, acted_at - event.t / speed)
+
+        def release(until) -> bool:
+            """Solta o que vence até essa hora; False se a reprodução acabou antes."""
+            while releases:
+                control = min(releases, key=lambda control: releases[control][0])
+                due, event = releases[control]
+                if due > until:
+                    break
+                if not ready(due):
+                    return False
+                change(control, event)
+                del releases[control]
+            return True
+
+        def attempt(action, *args, **options) -> bool:
+            nonlocal error
+            try:
+                action(*args, **options)
+            except Exception as exc:
+                error = error or exc
+                return False
+            return True
+
         try:
             index = 0
             while index < len(events):
                 event = events[index]
                 index += 1
-                control = changes = None
-                due = target = clock + event.t / speed
+                control, pressing = None, False
                 if event.kind in ("key", "button"):
                     control = (event.kind, event.key if event.kind == "key" else event.button)
-                    changes = event.pressed != (control in held)  # falso na repetição automática
-                    changed_at = self._changed.get(control, float("-inf"))
-                    if changes and event.pressed:
-                        due = max(due, changed_at + _FRAME_SECONDS)
-                        if acted is not None:
-                            due = max(due, acted_at + min((event.t - acted) / speed, _GAP_SECONDS))
-                        if event.kind == "button" and cursor == (event.x, event.y) and not locked(event):
-                            due = max(due, arrived_at + _HOVER_SECONDS)
-                    elif changes:
+                    pressing = event.pressed and (control in releases or control not in held)
+                    if not event.pressed and control in held:
                         # Segurar mais ou menos que o gravado faz o personagem parar em outro lugar.
-                        ends = changed_at + (event.t - held[control].t) / speed
-                        if event.kind == "button" and any(kind == "key" for kind, _ in held):
-                            ends = target  # um clique atrasado não segura o giro nem o fim da caminhada
-                        due = max(ends, changed_at + _FRAME_SECONDS)
-                finish_click(min(due, deadline))
-                if self._wait_until(min(due, deadline)):
+                        # Cada soltura vence sozinha: uma atrasada não segura as outras nem o giro.
+                        if control not in releases:
+                            hold = max((event.t - held[control].t) / speed, _FRAME_SECONDS)
+                            releases[control] = self._changed[control] + hold, event
+                        continue
+                # Cliques, teclas e o cursor livre esperam as solturas gravadas antes deles.
+                waits = pressing or event.kind in ("move", "scroll") or event.kind == "relative" and any(
+                    kind == "button" and not locked(up) for (kind, _), (_, up) in releases.items())
+                if waits and not release(float("inf")):
+                    break
+                due = target = clock + event.t / speed
+                if pressing:
+                    due = max(due, self._changed.get(control, float("-inf")) + _FRAME_SECONDS)
+                    if acted is not None:
+                        due = max(due, acted_at + min((event.t - acted) / speed, _GAP_SECONDS))
+                    if event.kind == "button" and cursor == (event.x, event.y) and not locked(event):
+                        due = max(due, arrived_at + _HOVER_SECONDS)
+                if not release(due) or not ready(due):
                     break
                 now = time.perf_counter()
-                if now >= deadline:
-                    break
                 if not held and now - target > _FRAME_SECONDS:
                     # Correr atrás espremeria as próximas ações: o resto do ciclo anda junto.
                     schedule += now - target
@@ -269,50 +318,33 @@ class Player:
                     index += 1
                 if event.kind in ("move", "relative"):
                     turned_at = event.t if event.kind == "relative" else None
-                if event.kind in ("move", "button", "scroll"):
+                if event.kind in ("move", "scroll"):
                     position = (event.x, event.y)
-                if control is None:
-                    send(event)
-                    if event.kind == "relative":
-                        cursor = None
-                    elif event.kind == "move" and cursor != position:
-                        cursor, arrived_at = position, time.perf_counter()
+                if pressing:
+                    change(control, event)
                     continue
-                if event.pressed and changes:
-                    held[control] = event
-                sent_at = send(event)
-                if not changes:
-                    continue
-                self._changed[control] = acted_at = now if sent_at is None else sent_at
-                acted = event.t
-                if not event.pressed:
-                    # O toque alongado até um quadro não empurra a ação seguinte.
-                    acted_at -= max(0, _FRAME_SECONDS - (event.t - held[control].t) / speed)
-                    del held[control]  # só depois de a soltura dar certo
-                    if not held:
-                        clock = schedule
-                elif len(held) == 1:
-                    clock = max(schedule, acted_at - event.t / speed)
+                send(event)
+                if event.kind == "relative":
+                    cursor = None
+                elif event.kind == "move" and cursor != position:
+                    cursor, arrived_at = position, time.perf_counter()
+            else:
+                release(float("inf"))
         except Exception as exc:
             error = exc
         finally:
             for control, event in reversed(held.items()):
                 if error is None and control in self._changed:
                     self._wait_until(self._changed[control] + _FRAME_SECONDS)  # não espera se parou
-                try:
-                    finish_click()
-                    if event.kind == "button":
-                        event = replace(event, x=position[0], y=position[1])
-                    changed = send(replace(event, pressed=False))
-                    self._changed[control] = time.perf_counter() if changed is None else changed
-                except Exception as exc:
-                    if error is None:
-                        error = exc
-            try:
-                finish_click()
-            except Exception as exc:
-                if error is None:
-                    error = exc
+                event = replace(event, pressed=False)
+                if event.kind == "button":
+                    event = replace(event, x=position[0], y=position[1])
+                # O movimento de 1 px e o que leva o cursor ao lugar podem falhar; a soltura, não.
+                attempt(finish_click)
+                if attempt(send, event) or event.kind == "button" and attempt(
+                        self._output.send, event, relative=True):
+                    self._changed[control] = time.perf_counter()
+            attempt(finish_click)
         if error is not None:
             raise error
         # Um ciclo que acaba no prazo não empurra o seguinte.
