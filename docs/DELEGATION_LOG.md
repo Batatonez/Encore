@@ -40,3 +40,5 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 | 2026-12-24 | Julgar os 10 símbolos | 2 | `gpt-6.3-astra` | ok |
 | 2026-12-24 | Aplicar a logo 3 no app e no ícone | 2 | `gpt-6.2-sol` | ok, mantida por decisão do usuário |
 | 2026-12-24 | 4 variações da logo 3 | 2 | `gpt-6.2-sol` | ok, usuário ficou com a logo 3 |
+| 2026-12-24 | Opção "Ao iniciar" por perfil | 2 | `gpt-6.2-sol` | ok |
+| 2026-12-24 | Apagar o campo "Ao iniciar" quando travado | 1 | `gpt-6-luna` | ok |

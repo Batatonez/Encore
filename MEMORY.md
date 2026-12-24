@@ -24,4 +24,4 @@ Entradas curtas e datadas (AAAA-MM-DD), a mais recente no fim. Atualize quando u
 - 2026-12-24: usuário recusou as 5 identidades: não quer animais nem fundo colorido. Escolheu preto e branco (vermelho só no gravar) e logo de símbolo abstrato.
 - 2026-12-24: usuário escolheu a logo 3 (três traços em degrau). Na revisão do ícone, o orquestrador viu que ela lembra as runas da SS e não publicou. Alternativas enviadas: 4 variações dela e a logo 1 (Dobra). Aguardando a escolha.
 - 2026-12-24: usuário viu a comparação da logo 3 com o símbolo da SS e decidiu manter a logo 3. Decisão tomada: não reabrir o assunto sem ele pedir.
-- 2026-12-24: usuário pediu a opção "Ao iniciar": uma parte que roda uma vez quando a repetição começa (exemplo: teleportar) e não se repete. Decisão do orquestrador: por perfil, escolhendo outro perfil já gravado. Em andamento na `task/019`.
+- 2026-12-24: usuário pediu a opção "Ao iniciar": uma parte que roda uma vez quando a repetição começa (exemplo: teleportar) e não se repete. Decisão do orquestrador: por perfil, escolhendo outro perfil já gravado. Pronto na `v1`.

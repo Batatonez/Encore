@@ -13,7 +13,7 @@ Memória entre sessões. Uma sessão nova lê este arquivo e o `MEMORY.md` antes
 
 ## Próximo passo
 
-- Usuário confirmar a correção do clique no Roblox; depois, merge da `v1` na `main`.
+- Usuário testar no jogo a opção "Ao iniciar" (pronta na `v1`) e confirmar a correção do clique no Roblox; depois, merge da `v1` na `main`.
 
 ## Pendências
 
