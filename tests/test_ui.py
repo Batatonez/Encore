@@ -5,7 +5,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QDeadlineTimer, QPoint, QRect, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
@@ -607,17 +607,24 @@ def test_nothing_starts_while_asking_to_close(window, control):
 
 
 def test_closing_waits_for_a_slow_player_without_blocking(window, control):
+    def wait_for(predicate):
+        if hasattr(QTest, "qWaitFor"):
+            return QTest.qWaitFor(predicate, 1000)
+        deadline = QDeadlineTimer(1000)
+        while not predicate() and not deadline.hasExpired():
+            QTest.qWait(min(10, deadline.remainingTime()))
+        return predicate()
+
     control.player.stuck = True
     control.toggle_play()
     window.close()
     window.close()
     control._closing_since -= 3
-    QTest.qWait(80)
+    assert wait_for(lambda: bool(control.notices) and "Soltando as teclas" in control.notices[-1][0])
     assert window.isVisible() and control.hub.running
-    assert "Soltando as teclas" in control.notices[-1][0]
     control.player.finish()
-    QTest.qWait(120)
-    assert not window.isVisible() and control.hub.calls.count("stop") == 1
+    assert wait_for(lambda: not window.isVisible())
+    assert control.hub.calls.count("stop") == 1
     control.shutdown()
     assert control.hub.calls.count("stop") == 1
 

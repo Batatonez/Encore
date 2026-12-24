@@ -395,3 +395,62 @@ def test_modifiers_released(monkeypatch):
     assert not inputs.modifiers_released()
     down.clear()
     assert inputs.modifiers_released()
+
+
+@pytest.mark.parametrize(
+    "pixel,origin,size,expected",
+    [
+        (0, 0, 1920, 0),
+        (960, 0, 1920, 32768),
+        (1919, 0, 1920, 65502),
+        (-1280, -1280, 3200, 0),
+        (0, -1280, 3200, 26215),
+        (-1, -1080, 2160, 32738),
+        (1920, -1280, 3200, 65535),
+    ],
+)
+def test_windows_absolute_axis(pixel, origin, size, expected):
+    assert inputs._absolute_axis(pixel, origin, size) == expected
+
+
+@pytest.mark.parametrize("needs_correction", [False, True])
+def test_windows_mouse_click_sequence(monkeypatch, needs_correction):
+    api = Mock()
+    api.GetSystemMetrics.side_effect = {76: -1280, 77: -1080, 78: 3200, 79: 2160}.__getitem__
+    api.SetThreadDpiAwarenessContext.return_value = -1
+    position = (0, -1)
+    cursor = Mock(side_effect=[
+        (-5, -5), (-1, -1) if needs_correction else position,
+        position, position, position, position,
+    ])
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    monkeypatch.setattr(inputs, "_user32", api, raising=False)
+    monkeypatch.setattr(inputs, "_windows_cursor_position", cursor)
+    monkeypatch.setattr(inputs, "_send_mouse", api.send)
+    monkeypatch.setattr(inputs, "sleep", api.sleep)
+    monkeypatch.setattr(inputs.keyboard, "Controller", Mock())
+    monkeypatch.setattr(inputs.mouse, "Controller", Mock())
+    monkeypatch.setattr(inputs.mouse, "Button", Enum("Button", {"left": (4, 2, 0)}))
+
+    output = inputs.Output()
+    output.send(Event(0, "button", x=0, y=-1, button="left", pressed=True))
+    output.send(Event(0, "button", x=0, y=-1, button="left"))
+
+    nudge = ((0x2001, 1, 0, 0), (0x2001, -1, 0, 0))
+    assert api.mock_calls == [
+        call.SetThreadDpiAwarenessContext(-3),
+        *(call.GetSystemMetrics(metric) for metric in (76, 77, 78, 79)),
+        call.send((0xC001, 26215, 32738, 0)),
+        *([call.SetCursorPos(*position)] if needs_correction else []),
+        call.sleep(0.015),
+        call.send(*nudge),
+        call.send((2, 0, 0, 0)),
+        call.sleep(0.005),
+        call.send(*nudge),
+        call.SetThreadDpiAwarenessContext(-1),
+        call.SetThreadDpiAwarenessContext(-3),
+        call.send((4, 0, 0, 0)),
+        call.sleep(0.005),
+        call.send(*nudge),
+        call.SetThreadDpiAwarenessContext(-1),
+    ]
