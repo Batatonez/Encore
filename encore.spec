@@ -1,10 +1,35 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 from pathlib import Path
+from runpy import run_path
 from sys import platform
 
 
 root = Path(SPECPATH)
+release = run_path(str(root / "encore" / "__init__.py"))
+exe_name = release["WINDOWS_EXE_NAME"]
+version = release["__version__"]
+version_resource = None
+if platform == "win32":
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct,
+        VSVersionInfo,
+    )
+
+    version_tuple = (*map(int, version.split(".")), 0)
+    version_resource = VSVersionInfo(
+        ffi=FixedFileInfo(filevers=version_tuple, prodvers=version_tuple),
+        kids=[
+            StringFileInfo([StringTable("041604B0", [
+                StringStruct("ProductName", "Encore"),
+                StringStruct("FileDescription", "Encore — gravador de macros"),
+                StringStruct("FileVersion", version),
+                StringStruct("ProductVersion", version),
+                StringStruct("OriginalFilename", exe_name),
+            ])]),
+            VarFileInfo([VarStruct("Translation", [0x0416, 1200])]),
+        ],
+    )
 
 a = Analysis(
     [str(root / "encore" / "__main__.py")],
@@ -62,7 +87,8 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="Encore",
+    name=Path(exe_name).stem if platform == "win32" else "Encore",
+    version=version_resource,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

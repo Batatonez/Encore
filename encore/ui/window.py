@@ -1,16 +1,27 @@
 """A barra do Encore e o painel que abre embaixo dela."""
 
+<<<<<<< HEAD
 from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QRect, QSize, QStandardPaths, Qt, QTimer, QVariantAnimation
+=======
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QEasingCurve, QRect, QStandardPaths, Qt, QTimer, QVariantAnimation
+>>>>>>> task/029
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QListWidget, QListWidgetItem,
     QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
+<<<<<<< HEAD
 from encore.model import MAX_STEP_COUNT, Profile, Step
+=======
+from encore import __version__
+>>>>>>> task/029
 from encore.ui import style
 from encore.ui.controller import Controller, State, duration, format_hotkey
 from encore.ui.editor import Editor
@@ -101,6 +112,7 @@ class Window(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._apply_flags()
+        self.setWindowIcon(QGuiApplication.windowIcon())
 
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
@@ -474,6 +486,7 @@ class Window(QWidget):
             row.addWidget(control)
             column.addWidget(holder)
         column.addStretch()
+        column.addWidget(label(f"Encore {__version__}", "muted", 12))
         return _scrolling(page)
 
     def _hotkey_field(self, target: str, name: str) -> HotkeyField:
@@ -892,6 +905,20 @@ class Window(QWidget):
             self.controller.export_profile(profile, Path(path))
 
     # Janela
+
+    def event(self, event: QEvent) -> bool:
+        if (sys.platform == "win32" and event.type() in (QEvent.Type.Show, QEvent.Type.WinIdChange)
+                and QGuiApplication.platformName() == "windows"):
+            # A criação do QWidget ainda pode atualizar o ícone pelo plugin do Qt.
+            QTimer.singleShot(0, self, self._set_native_icons)
+        return super().event(event)
+
+    def _set_native_icons(self) -> None:
+        from encore.ui.app import _set_windows_window_icons
+
+        hwnd = self.effectiveWinId()
+        if hwnd:
+            _set_windows_window_icons(int(hwnd))
 
     def _apply_flags(self) -> None:
         flags = (Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint

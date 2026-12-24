@@ -17,7 +17,7 @@ Atalhos padrão: **F8** grava, **F9** repete e **F10** para tudo.
 
 ## Baixar
 
-Abra a aba **Actions** do repositório (é preciso estar logado no GitHub), selecione uma execução concluída e baixe o artifact **Encore** em `.zip`. Ele contém `Encore.exe`.
+Abra a aba **Actions** do repositório (é preciso estar logado no GitHub), selecione uma execução concluída e baixe o artifact **Encore** em `.zip`. Ele contém `Encore 1.0.exe`.
 
 ## Rodar do código
 
@@ -36,7 +36,7 @@ Para gerar o executável:
 pyinstaller encore.spec
 ```
 
-O arquivo será criado em `dist\Encore.exe`.
+O arquivo será criado em `dist\Encore 1.0.exe`.
 
 ## Limitações
 
