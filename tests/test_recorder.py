@@ -299,3 +299,25 @@ def test_stop_only_keeps_duration_without_touching_the_cursor():
     events = desk.recorder.stop()
     assert events[-1] == Event(desk.now, "wait")
     assert [event.kind for event in events].count("move") == 10
+
+
+@pytest.mark.parametrize("raw_first", [False, True])
+@pytest.mark.parametrize("offset", [(0, 0), (1, 0), (-1, -1), (7, 0), (400, 90)])
+@pytest.mark.parametrize("from_anchor", [True, False])
+def test_real_click_mid_frame_never_loses_turn(raw_first, offset, from_anchor):
+    desk = FakeDesk(raw_first)
+    anchor = desk.anchor = desk.cursor
+    desk.turn(100, 9, -4)
+    for _ in range(5):
+        desk.anchor = None
+        desk.turn(4, 30, 12)
+        x, y = anchor if from_anchor else desk.cursor
+        for pressed in (True, False):
+            desk.recorder.feed(Event(0, "button", x=x + offset[0], y=y + offset[1],
+                                     button="left", pressed=pressed))
+        desk.turn(4, -3, 5)  # o jogo ainda não recolocou o cursor
+        desk.anchor = desk.cursor = anchor
+        desk.turn(40, 1, 1)
+    events = desk.recorder.stop()
+    assert total(events) == desk.sent
+    assert {event.kind for event in events} == {"relative", "button", "wait"}

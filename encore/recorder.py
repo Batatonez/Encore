@@ -82,7 +82,10 @@ class Recorder:
             else:
                 event = replace(event, t=now)
                 if self._anchor is not None and event.kind != "key":
-                    self._observe((event.x, event.y), now)
+                    # Clique e rolagem também mostram onde o cursor está. Fora do ponto
+                    # preso não provam nada: o veredito fica para o próximo movimento.
+                    if (event.x, event.y) == self._anchor:
+                        self._pin(self._anchor, now)
                 if now - self._moved_at > 2 * _FOLLOW_SECONDS:
                     self._close()
             self._tail.append((event, cursor))
@@ -118,15 +121,6 @@ class Recorder:
         self._settle(self._onset(len(self._tail), now), locked=True)
         self._anchor = cursor
         self._anchored_at = now
-
-    def _observe(self, cursor: tuple[int, int], now: float) -> None:
-        """Clique e rolagem também mostram onde o cursor está."""
-        if cursor == self._anchor:
-            self._pin(cursor, now)
-        elif cursor != self._last and not self._held:
-            # Foi levado para outro lugar sem o mouse andar: o jogo soltou o cursor.
-            self._settle(len(self._tail), locked=True)
-            self._anchor = None
 
     def _onset(self, index: int, began: float) -> int:
         """Inclui a amostra bruta que chegou logo antes do hook do mesmo movimento."""

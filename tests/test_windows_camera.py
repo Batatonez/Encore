@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,6 +75,9 @@ def recording():
 
     def physical_filter(message, data):
         flags = 0 if data.dwExtraInfo == TAG else data.flags
+        if data.dwExtraInfo == TAG and message in (0x0201, 0x0202):  # botão esquerdo
+            hub._on_click(data.pt.x, data.pt.y, inputs.mouse.Button.left, message == 0x0201)
+            return False
         return mouse_filter(message, SimpleNamespace(pt=data.pt, mouseData=data.mouseData, flags=flags))
 
     def physical_raw(packet):
@@ -88,10 +92,10 @@ def recording():
         hub.stop()
 
 
-def inject(steps, interval=0.004):
+def inject(steps, flags=0x2001, interval=0.004):
     for dx, dy in steps:
         packet = inputs.INPUT(type=inputs.INPUT.MOUSE, value=inputs.INPUT_union(
-            mi=inputs.MOUSEINPUT(dwFlags=0x2001, dx=dx, dy=dy, dwExtraInfo=TAG)))
+            mi=inputs.MOUSEINPUT(dwFlags=flags, dx=dx, dy=dy, dwExtraInfo=TAG)))
         assert inputs.SendInput(1, ctypes.byref(packet), ctypes.sizeof(packet)) == 1
         time.sleep(interval)
 
@@ -112,8 +116,8 @@ def test_locked_turn_is_recorded_and_replayed_exactly(game, recording, monkeypat
     # Passos grandes passam dos limites de aceleração do ponteiro; pequenos, não.
     steps = [(9, -4), (1, 0), (30, 12), (-3, 5)] * 25
     inject(steps[:50])
-    for pressed in (True, False):
-        recorder.feed(Event(0, "button", x=CENTER[0] + 7, y=CENTER[1], button="left", pressed=pressed))
+    for flags in (0x0002, 0x0004):  # LEFTDOWN, LEFTUP
+        inject([(0, 0)], flags)
     inject(steps[50:])
     expected = [sum(dx for dx, _ in steps), sum(dy for _, dy in steps)]
     assert game.settled_total() == expected
@@ -129,7 +133,9 @@ def test_locked_turn_is_recorded_and_replayed_exactly(game, recording, monkeypat
     assert {e.kind for e in events[:last + 1]} == {"relative", "button"}
     assert len(events) - last - 1 >= 100 and {e.kind for e in events[last + 1:]} == {"key", "move", "wait"}
 
-    locked = events[:last + 1]
+    assert [e.pressed for e in events[:last + 1] if e.kind == "button"] == [True, False]
+    # Fora do lugar de propósito: reposicionar o cursor no clique apareceria aqui.
+    locked = [replace(e, x=e.x + 7) if e.kind == "button" else e for e in events[:last + 1]]
     for speed in (0.5, 1, 10):
         output.send(Event(0, "move", x=CENTER[0], y=CENTER[1]))
         game.ask("lock")
