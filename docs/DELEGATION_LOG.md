@@ -36,3 +36,5 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 | 2026-12-24 | Medir atraso da repetição no Windows | 2 | `gpt-6-luna` | ok, player não atrasa |
 | 2026-12-24 | Clique em jogos (Roblox) | 3 | `gpt-6.2-sol` | refeito (movimento após a soltura) |
 | 2026-12-24 | Paleta preto e branco no app | 2 | Opus | ok |
+| 2026-12-24 | 10 símbolos abstratos (5 por modelo) | 2 | Opus, `gpt-6.2-sol` | aguardando escolha |
+| 2026-12-24 | Julgar os 10 símbolos | 2 | `gpt-6.3-astra` | ok |
