@@ -1,79 +1,29 @@
-"""Editor de ações: a lista do que o macro faz, com apagar, mudar espera e desfazer."""
-
-import os
+"""Editor de ações: o que o macro faz numa linha do tempo e numa lista, com desfazer."""
 
 from PySide6.QtCore import (
     QAbstractListModel, QEvent, QModelIndex, QRect, QSize, Qt, QTimer, Signal,
 )
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QShortcut
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDoubleSpinBox, QHBoxLayout, QListView, QPushButton, QStyle,
+    QAbstractItemView, QDoubleSpinBox, QHBoxLayout, QListView, QPushButton, QScrollArea, QStyle,
     QStyledItemDelegate, QToolTip, QVBoxLayout, QWidget,
 )
 
-from encore.actions import PAUSE_SECONDS, Action, Timeline
+from encore.actions import Action, Timeline
 from encore.model import Event, Profile
 from encore.ui import style
-from encore.ui.controller import MAX_EVENTS, Controller, format_hotkey
+from encore.ui.controller import MAX_EVENTS, Controller
+from encore.ui.timeline import TimelineView, describe, format_seconds
 from encore.ui.widgets import format_time, label, line, tip
 
 ROW_HEIGHT = 40
 _UNDO_EVENTS = 2_000_000  # soma dos macros guardados para desfazer: limita a memória
-_BUTTONS = {"left": "esquerdo", "right": "direito", "middle": "do meio",
-            "x1": "lateral 1", "x2": "lateral 2"}
-_SCROLLS = {"up": "para cima", "down": "para baixo", "side": "para o lado"}
-_ICON, _DETAIL, _TIME, _WAIT = range(Qt.ItemDataRole.UserRole, Qt.ItemDataRole.UserRole + 4)
+_ICON, _DETAIL, _TIME, _FIELD, _LEAD = range(Qt.ItemDataRole.UserRole, Qt.ItemDataRole.UserRole + 5)
 
 
-def _seconds(value: float) -> str:
-    return f"{value:.1f}".replace(".", ",") + " s"
-
-
-def key_name(key: str) -> str:
-    """Nome da tecla gravada: ao contrário dos atalhos, letras chegam como código."""
-    if key.startswith("vk:"):
-        code = int(key[3:])
-        if 0x30 <= code <= 0x39 or 0x41 <= code <= 0x5A:
-            return chr(code)
-        if os.name == "nt" and 0xBA <= code <= 0xE2:  # pontuação e Ç mudam com o teclado
-            from ctypes import windll
-            char = windll.user32.MapVirtualKeyW(code, 2) & 0xFFFF
-            if char:
-                return chr(char).upper()
-    if key == "alt_gr":
-        return "Alt Gr"
-    key = key.removesuffix("_l").removesuffix("_r")
-    return "Windows" if key == "cmd" else format_hotkey(key)
-
-
-def describe(action: Action) -> tuple[str, str, str]:
-    """Ícone, texto e detalhe de uma linha."""
-    long = action.seconds >= PAUSE_SECONDS
-    lasting = f"por {_seconds(action.seconds)}" if long else ""
-    if action.kind == "wait":
-        names = [key_name(name) if kind == "key" else f"botão {_BUTTONS[name]}"
-                 for kind, name in action.held]
-        return "clock", "Esperar", f"segurando {' + '.join(names)}" if names else ""
-    if action.kind == "key":
-        name = key_name(action.name)
-        return "key", f"Segurar {name} {lasting}" if long else (
-            name if name.startswith("Tecla ") else f"Tecla {name}"), ""
-    if action.kind == "scroll":
-        icon = "wheel_down" if action.name == "down" else "wheel_up"
-        return (icon if action.name != "side" else "mouse_middle",
-                f"Rolar {_SCROLLS[action.name]}", "")
-    if action.kind == "move":
-        return "move", "Mover o mouse", lasting
-    if action.kind == "turn":
-        return "turn", "Girar a câmera", lasting
-    icon = f"mouse_{action.name}" if action.name in ("left", "right") else "mouse_middle"
-    button = _BUTTONS[action.name]
-    if action.kind == "drag":
-        return "drag", "Arrastar" + ("" if action.name == "left" else f" com o botão {button}"), ""
-    place = f"em {action.x}, {action.y}"
-    if long:
-        return icon, f"Segurar botão {button} {lasting}", place
-    return icon, f"Clique {button}", place
+def _has_field(action: Action) -> bool:
+    """O tempo muda na própria linha: esperas e o que fica apertado de forma perceptível."""
+    return action.kind == "wait" or describe(action)[1].startswith("Segurar")
 
 
 class ActionModel(QAbstractListModel):
@@ -91,14 +41,17 @@ class ActionModel(QAbstractListModel):
 
     def flags(self, index) -> Qt.ItemFlag:
         flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
-        if index.isValid() and self.actions[index.row()].kind == "wait":
+        if index.isValid() and _has_field(self.actions[index.row()]):
             flags |= Qt.ItemFlag.ItemIsEditable
         return flags
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         action = self.actions[index.row()]
-        if role == _WAIT:
-            return _seconds(action.seconds) if action.kind == "wait" else ""
+        if role == _FIELD:
+            return format_seconds(action.seconds) if _has_field(action) else ""
+        if role == _LEAD:  # o que vem antes do campo de tempo, que já mostra a duração
+            text = describe(action)[1]
+            return text.removesuffix(f" {format_seconds(action.seconds)}") if _has_field(action) else text
         if role == _TIME:
             return format_time(action.start, tenths=True)
         if role in (_ICON, _DETAIL, Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.AccessibleTextRole):
@@ -110,7 +63,7 @@ class ActionModel(QAbstractListModel):
             if role == Qt.ItemDataRole.DisplayRole:
                 return text
             if action.kind == "wait":
-                text += f" {_seconds(action.seconds)}"
+                text += f" {format_seconds(action.seconds)}"
             return ", ".join(part for part in (
                 text, detail, f"aos {format_time(action.start, tenths=True)}") if part)
         return None
@@ -120,12 +73,13 @@ def _trash_rect(row: QRect) -> QRect:
     return QRect(row.right() - 45, row.top() + 5, 30, 30)
 
 
-def _field_rect(row: QRect) -> QRect:
-    return QRect(row.left() + 176, row.top() + 6, 72, 28)
+def _field_rect(row: QRect, lead: str = "Esperar") -> QRect:
+    before = QFontMetrics(style.font()).horizontalAdvance(lead)
+    return QRect(row.left() + 116 + before + 12, row.top() + 6, 72, 28)
 
 
 class ActionDelegate(QStyledItemDelegate):
-    """Linha: momento, ícone, texto, campo de tempo nas esperas e o botão de apagar."""
+    """Linha: momento, ícone, texto, campo de tempo e o botão de apagar."""
 
     retimed = Signal(int, float)
 
@@ -175,18 +129,18 @@ class ActionDelegate(QStyledItemDelegate):
         text.setRight(trash.left() - 12)
         painter.setFont(style.font())
         painter.setPen(QColor(color(style.TEXT)))
-        painter.drawText(text, align, index.data())
-        wait = index.data(_WAIT)
-        if wait:
-            field = _field_rect(row)
+        lead, seconds = index.data(_LEAD), index.data(_FIELD)
+        painter.drawText(text, align, lead)
+        if seconds:
+            field = _field_rect(row, lead)
             painter.setPen(QColor(style.BORDER if enabled else style.LINE))
             painter.setBrush(QColor(style.RAISED))
             painter.drawRoundedRect(field.toRectF().adjusted(.5, .5, -.5, -.5), 6, 6)
             painter.setPen(QColor(color(style.TEXT)))
-            painter.drawText(field, Qt.AlignmentFlag.AlignCenter, wait)
+            painter.drawText(field, Qt.AlignmentFlag.AlignCenter, seconds)
             text.setLeft(field.right() + 12)
         else:
-            text.setLeft(text.left() + painter.fontMetrics().horizontalAdvance(index.data()) + 12)
+            text.setLeft(text.left() + painter.fontMetrics().horizontalAdvance(lead) + 12)
         painter.setFont(style.font(12))
         painter.setPen(QColor(color(style.MUTED)))
         painter.drawText(text, align, painter.fontMetrics().elidedText(
@@ -209,11 +163,11 @@ class ActionDelegate(QStyledItemDelegate):
         field.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         field.setAlignment(Qt.AlignmentFlag.AlignCenter)
         field.setFont(style.font())
-        field.setAccessibleName("Tempo de espera em segundos")
+        field.setAccessibleName("Duração em segundos")
         return field
 
     def updateEditorGeometry(self, editor, option, index) -> None:
-        editor.setGeometry(_field_rect(option.rect))
+        editor.setGeometry(_field_rect(option.rect, index.data(_LEAD)))
 
     def setEditorData(self, editor, index) -> None:
         editor.setValue(index.model().actions[index.row()].seconds)
@@ -230,7 +184,7 @@ class ActionDelegate(QStyledItemDelegate):
     def helpEvent(self, event, view, option, index) -> bool:
         if index.isValid() and _trash_rect(option.rect).contains(event.pos()):
             QToolTip.showText(event.globalPos(), tip("Apagar"), view)
-        elif index.data(_WAIT) and _field_rect(option.rect).contains(event.pos()):
+        elif index.data(_FIELD) and _field_rect(option.rect, index.data(_LEAD)).contains(event.pos()):
             QToolTip.showText(event.globalPos(), tip("Clique para mudar o tempo"), view)
         else:
             QToolTip.hideText()
@@ -253,7 +207,7 @@ class ActionList(QListView):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setAccessibleName("Ações do macro")
-        self.setAccessibleDescription("Delete apaga. Enter muda o tempo de uma espera")
+        self.setAccessibleDescription("Delete apaga. Enter muda a duração")
 
     def selected_rows(self) -> list[int]:
         return [row for part in self.selectionModel().selection()
@@ -291,7 +245,8 @@ class ActionList(QListView):
             if self._on_trash(position).isValid():
                 self._pressed = index.row()
                 return
-            if (index.data(_WAIT) and _field_rect(self.visualRect(index)).contains(position)
+            if (index.data(_FIELD)
+                    and _field_rect(self.visualRect(index), index.data(_LEAD)).contains(position)
                     and event.modifiers() == Qt.KeyboardModifier.NoModifier):
                 self.setCurrentIndex(index)
                 self.edit(index)
@@ -318,7 +273,7 @@ class ActionList(QListView):
             if rows:
                 self.erased.emit(rows)
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            if self.currentIndex().data(_WAIT):
+            if self.currentIndex().data(_FIELD):
                 self.edit(self.currentIndex())
         else:
             super().keyPressEvent(event)
@@ -352,14 +307,21 @@ class Editor(QWidget):
         self.title = label("Ações do macro")
         self.title.setFont(style.font(weight=QFont.Weight.Medium))
         self.caption = label(role="muted", size=12)
+        self.caption.setWordWrap(True)  # com letra grande, o texto não pode alargar o editor
 
         self.model = ActionModel(self)
         self.list = ActionList()
         self.list.setModel(self.model)
         self.list.erased.connect(self._erase)
         self.list.itemDelegate().retimed.connect(self._retime)
+        self.list.setMinimumHeight(3 * ROW_HEIGHT)
+        self.timeline = TimelineView()
+        self.timeline.picked.connect(self._pick)
+        self.timeline.moved.connect(self._move)
+        self.timeline.resized.connect(self._resize)
+        self.timeline.erased.connect(self._erase_selected)
         controller.about_to_play.connect(self.commit)
-        self.list.selectionModel().selectionChanged.connect(lambda: self._show_caption())
+        self.list.selectionModel().selectionChanged.connect(self._selection_changed)
 
         header = QHBoxLayout()
         header.setContentsMargins(12, 8, 12, 8)
@@ -370,18 +332,30 @@ class Editor(QWidget):
         hint = QHBoxLayout()
         hint.setContentsMargins(20, 12, 20, 8)
         hint.addWidget(self.caption)
+        body = QWidget()
+        inside = QVBoxLayout(body)
+        inside.setContentsMargins(0, 8, 0, 8)
+        inside.setSpacing(0)
+        inside.addWidget(self.timeline)
+        inside.addLayout(hint)
+        inside.addWidget(self.list, 1)
+        # Só rola numa tela baixa, onde a linha do tempo e três linhas da lista não cabem.
+        area = QScrollArea(widgetResizable=True)
+        area.setFrameShape(QScrollArea.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        area.setWidget(body)
         column = QVBoxLayout(self)
-        column.setContentsMargins(0, 0, 0, 8)
+        column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(0)
         column.addLayout(header)
         column.addWidget(line())
-        column.addLayout(hint)
-        column.addWidget(self.list, 1)
+        column.addWidget(area, 1)
 
     def open_profile(self, profile: Profile) -> None:
         self._profile = profile
         self._undo.clear()
-        self._show(profile.events, 0)
+        self._show(profile.events, 0, fresh=True)
         self.list.scrollToTop()
         self.list.clearSelection()  # nada a apagar antes de a pessoa escolher
         self.list.setFocus()
@@ -400,10 +374,12 @@ class Editor(QWidget):
         """Fecha se o perfil na tela, ou o macro dele, já não é o que está aberto aqui."""
         if self._profile is not None and (self.controller.current is not self._profile
                                           or self._profile.events is not self._events):
+            self.timeline.cancel()
             self.close_profile()
 
     def commit(self) -> None:
-        """Aplica o tempo que ainda está sendo digitado."""
+        """Aplica o tempo que ainda está sendo digitado, ou o arrasto em andamento."""
+        self.timeline.commit()
         delegate = self.list.itemDelegate()
         for field in self.list.viewport().findChildren(QDoubleSpinBox):
             if not field.isHidden():
@@ -416,37 +392,78 @@ class Editor(QWidget):
             self._show(events, row)
             self.controller.set_events(self._profile, events)
 
+    def _pick(self, row: int) -> None:
+        if row < 0:
+            self.list.clearSelection()
+        else:
+            self.list.setCurrentIndex(self.model.index(row))
+
+    def _selection_changed(self) -> None:
+        self.timeline.select(self.list.selected_rows())
+        self._show_caption()
+
+    def _erase_selected(self) -> None:
+        rows = self.list.selected_rows()
+        if rows:
+            self._erase(rows)
+
     def _erase(self, rows: list[int]) -> None:
-        self._change(self._timeline.without(rows), min(rows))
+        self._change(self._timeline.without(rows), min(rows), min(rows))
+
+    def _move(self, row: int, start: float) -> None:
+        self._change(*self._timeline.moved(row, start), row)
+        self._ignore_click()
+
+    def _resize(self, row: int, seconds: float) -> None:
+        self._change(*self._timeline.resized(row, seconds), row)
+        self._ignore_click()
+
+    def _ignore_click(self) -> None:
+        """O clique que confirmou uma edição encontraria outra linha no lugar da que se vê."""
+        self.list.shifted = True
+        QTimer.singleShot(0, self, lambda: setattr(self.list, "shifted", False))
 
     def _retime(self, row: int, seconds: float) -> None:
         def layout():
-            return self.model.rowCount(), self.list.verticalScrollBar().value()
+            return [a.kind for a in self._timeline.actions], self.list.verticalScrollBar().value()
 
         before = layout()
-        self._change(self._timeline.with_wait(row, seconds), row)
+        edited = row
+        waiting = self._timeline.actions[row].kind == "wait"
+        if waiting:
+            timeline = self._timeline.with_wait(row, seconds)
+        else:
+            timeline, row = self._timeline.resized(row, seconds)
+        self._change(timeline, row, edited)
         if layout() != before:
-            self.list.clearSelection()  # a espera sumiu: Delete não pode cair na vizinha
-            self.list.shifted = True
-            QTimer.singleShot(0, lambda: setattr(self.list, "shifted", False))
+            if waiting:
+                self.list.clearSelection()  # a espera sumiu: Delete não pode cair na vizinha
+            self._ignore_click()
+        if not waiting and timeline.actions[row].seconds < seconds - 0.05:
+            self.controller.notice.emit(
+                "A duração parou onde a mesma tecla ou o mesmo botão é apertado de novo", False)
 
-    def _change(self, timeline: Timeline, row: int) -> None:
-        if self._profile.events is not self._events:
-            return  # uma gravação trocou o macro
+    def _change(self, timeline: Timeline, row: int, before: int) -> None:
+        """row é a linha da ação depois da edição; before, a de antes, que o desfazer escolhe."""
+        if self._profile.events is not self._events or not any(
+                profile is self._profile for profile in self.controller.profiles):
+            return  # uma gravação trocou o macro, ou o perfil foi excluído
         if len(timeline.events) > MAX_EVENTS:  # o perfil não abriria mais
             self.controller.notice.emit(
                 "A mudança não foi feita: o macro passaria do tamanho máximo. "
                 "Apague outra ação antes", True)
             return
-        self._undo.append((self._events, row))
+        self._undo.append((self._events, before))
         while len(self._undo) > 1 and sum(len(events) for events, _ in self._undo) > _UNDO_EVENTS:
             del self._undo[0]
         self._show(timeline.events, row, timeline)
         self.controller.set_events(self._profile, timeline.events)
 
-    def _show(self, events: list[Event], row: int, timeline: Timeline | None = None) -> None:
+    def _show(self, events: list[Event], row: int, timeline: Timeline | None = None,
+              fresh: bool = False) -> None:
         self._events = events
         self._timeline = timeline or Timeline(events)
+        self.timeline.show_timeline(self._timeline, fresh)
         self.model.show_actions(self._timeline.actions)
         self.undo_button.setEnabled(bool(self._undo))
         index = self.model.index(min(row, self.model.rowCount() - 1))
@@ -464,5 +481,5 @@ class Editor(QWidget):
         else:
             total = f"{count:,}".replace(",", ".")
             text = (f"{total} {'ação' if count == 1 else 'ações'}. "
-                    f"Pausas de menos de {_seconds(PAUSE_SECONDS)} não aparecem")
+                    "Arraste um bloco para mudar o momento, ou a borda direita para a duração")
         self.caption.setText(text)

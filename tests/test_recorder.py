@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 
@@ -8,10 +9,10 @@ from encore.recorder import Recorder
 
 
 def test_lifecycle_and_timestamps():
-    times = iter([10, 10.25, 10.5, 11, 20, 20.125, 21])
+    times = iter([10, 10.5, 10.75, 11, 12, 20, 20.125, 21])
     recorder = Recorder(clock=lambda: next(times))
-    move = Event(99, "move", x=-2)
-    scroll = Event(99, "scroll", dy=-1)
+    move = Event(0.25, "move", x=-2)  # chegou 0,25 s depois de acontecer
+    scroll = Event(0.25, "scroll", dy=-1)
     assert not recorder.active
     recorder.feed(move)
     recorder.start()
@@ -22,7 +23,7 @@ def test_lifecycle_and_timestamps():
     assert not recorder.active
     assert recorder.stop() == []
     recorder.start()
-    recorder.feed(move)
+    recorder.feed(replace(move, t=0))
     assert recorder.stop() == [replace(move, t=0.125), Event(1, "wait")]
 
 
@@ -54,11 +55,11 @@ def test_drops_last_left_click_and_later_mouse_events():
     recorder.start()
     for event in [*first_click, right, left, key, Event(0, "move"), replace(left, pressed=False)]:
         recorder.feed(event)
-    assert recorder.stop(drop_last_click=True) == [*first_click, right, key]
+    assert recorder.stop(drop_last_click=True) == [*first_click, right, key, Event(0, "wait")]
 
     recorder.start()
     recorder.feed(right)
-    assert recorder.stop(drop_last_click=True) == [right]
+    assert recorder.stop(drop_last_click=True) == [right, Event(0, "wait")]
 
 
 def test_concurrent_key_repeat_records_all_presses():
@@ -97,6 +98,7 @@ def test_stop_drops_only_unreleased_modifiers_after_last_action():
     recorder.start()
     for event in (shift, key, ctrl, alt, replace(alt, pressed=False), move, ctrl):
         recorder.feed(event)
+    recorder.cut = 0, "ctrl+f8"
     assert recorder.stop() == [shift, key, alt, replace(alt, pressed=False), move, Event(0, "wait")]
 
 
@@ -167,7 +169,9 @@ def test_right_drag_turn_is_relative_from_first_to_last_sample(raw_first, frame)
     assert {event.kind for event in events[release + 1:]} == {"move", "wait"}
     assert total(events) == sent
     assert release - press < 1610 / 3
-    assert len(events) - release == 602
+    # Cerca de um movimento a cada 8 ms, sem perder o último ponto.
+    assert 600 / 9 < len(events) - release < 600 / 6
+    assert (events[-2].x, events[-2].y) == desk.cursor
     assert all(event.dx == event.dy == 0 for event in events if event.kind == "move")
     assert [event.t for event in events] == sorted(event.t for event in events)
 
@@ -215,7 +219,8 @@ def test_tiny_clip_locks_even_if_hook_never_shows_a_jump():
     for _ in range(50):
         recorder.feed(Event(0, "move", x=9, y=9))
         recorder.feed(Event(0, "relative", x=9, y=9, dx=2, dy=-1, pressed=True))
-    assert recorder.stop() == [Event(0, "relative", dx=100, dy=-50), Event(0, "wait")]
+    assert recorder.stop() == [
+        Event(0, "relative", dx=2, dy=-1), Event(0, "relative", dx=98, dy=-49), Event(0, "wait")]
 
 
 @pytest.mark.parametrize("raw_first", [False, True])
@@ -298,7 +303,8 @@ def test_stop_only_keeps_duration_without_touching_the_cursor():
     desk.now += 3
     events = desk.recorder.stop()
     assert events[-1] == Event(desk.now, "wait")
-    assert [event.kind for event in events].count("move") == 10
+    assert (events[-2].x, events[-2].y) == desk.cursor and events[-2].t == pytest.approx(0.01)
+    assert {event.kind for event in events[:-1]} == {"move"}
 
 
 @pytest.mark.parametrize("raw_first", [False, True])
@@ -321,3 +327,167 @@ def test_real_click_mid_frame_never_loses_turn(raw_first, offset, from_anchor):
     events = desk.recorder.stop()
     assert total(events) == desk.sent
     assert {event.kind for event in events} == {"relative", "button", "wait"}
+
+
+def test_click_records_whether_the_game_held_the_cursor():
+    desk = FakeDesk()
+    desk.turn(100, 1, 0)
+    desk.button(True, "left")
+    desk.button(False, "left")
+    desk.now += 0.3
+    desk.anchor = desk.cursor
+    desk.turn(200, 2, 0)
+    desk.now += 0.2  # parado, mirando: o tempo não diz se o cursor está preso
+    desk.button(True, "left")
+    desk.button(False, "left")
+    desk.recorder.feed(Event(0, "scroll", *desk.cursor, dy=1))
+    events = desk.recorder.stop()
+    assert [event.locked for event in events if event.kind in ("button", "scroll")] == [
+        False, False, True, True, True]
+
+
+def test_turn_without_any_absolute_motion_is_kept():
+    desk = FakeDesk()
+    desk.turn(100, 1, 0)
+    desk.now += 0.5
+    for _ in range(300):  # o hook morreu, ou o jogo nem deixa o cursor andar
+        desk.now += 0.001
+        desk.recorder.feed(Event(0, "relative", dx=2, dy=-1))
+    assert total(desk.recorder.stop()) == [600, -300]
+
+
+def test_turn_keeps_direction_changes_and_the_time_of_the_last_piece():
+    desk = FakeDesk()
+    desk.anchor = desk.cursor
+    desk.turn(100, 0, 1)
+    for _ in range(5):
+        desk.turn(20, 3, 1)
+        desk.turn(20, -3, 1)
+    desk.key()
+    turns = [event for event in desk.recorder.stop() if event.kind == "relative"]
+    assert sum(abs(event.dx) for event in turns) == 600
+    assert turns[-1].t == pytest.approx(desk.now, abs=0.002)
+    assert len(turns) < 150
+
+
+def test_drag_path_is_kept_whole():
+    desk = FakeDesk()
+    desk.button(True, "left")
+    desk.turn(50, 1, 0)
+    desk.button(False, "left")
+    assert [event.kind for event in desk.recorder.stop()].count("move") == 50
+
+
+def test_shift_held_until_the_end_stays_when_the_hotkey_does_not_use_it():
+    now = [0]
+    recorder = Recorder(clock=lambda: now[0])
+    shift = Event(0, "key", key="shift_l", pressed=True)
+    recorder.start()
+    recorder.feed(shift)
+    now[0] = 2
+    recorder.cut = 2, "f8"
+    now[0] = 3  # a interface demorou a tratar o atalho
+    assert recorder.feed(Event(0, "key", key="vk:65", pressed=True)) == 0
+    assert recorder.stop() == [shift, Event(2, "wait")]
+
+
+def test_stop_by_mouse_keeps_the_final_pause_and_a_click_that_was_not_the_stop():
+    now = [0]
+    recorder = Recorder(clock=lambda: now[0])
+    press = Event(0, "button", button="left", pressed=True)
+    click = [press, replace(press, pressed=False)]
+
+    def record(*events):
+        now[0] = 0
+        recorder.start()
+        for at, event in events:
+            now[0] = at
+            recorder.feed(event)
+        now[0] += 0.1
+        return recorder.stop(drop_last_click=True)
+
+    key = Event(0, "key", key="vk:87", pressed=True)
+    assert record((1, key), (6, click[0]), (6.05, click[1])) == [replace(key, t=1), Event(6, "wait")]
+    scrolled = record((1, click[0]), (1, click[1]), (1, Event(0, "scroll", dy=1)))
+    assert [event.kind for event in scrolled] == ["button", "button", "scroll", "wait"]
+    old = record((1, click[0]), (1, click[1]), (5, key))
+    assert [event.kind for event in old] == ["button", "button", "key", "wait"]
+
+
+@pytest.mark.parametrize("kind", ["button", "scroll"])
+def test_click_after_the_menu_frees_the_cursor_is_not_locked(kind):
+    now = [0.0]
+    recorder = Recorder(clock=lambda: now[0])
+    recorder.start()
+    for _ in range(50):
+        now[0] += 0.008
+        recorder.feed(Event(0, "relative", x=400, y=300, dx=3, pressed=True))
+    now[0] += 0.1
+    recorder.feed(Event(0, "key", key="esc", pressed=True))
+    recorder.feed(Event(0, "key", key="esc"))
+    now[0] += 0.1
+    # O menu recolocou o cursor sozinho: nenhum movimento físico veio antes.
+    event = Event(0, kind, x=700, y=200, locked=False, **(
+        {"button": "left", "pressed": True} if kind == "button" else {"dy": 1}))
+    recorder.feed(event)
+    events = recorder.stop()
+    assert [e.locked for e in events if e.kind == kind] == [False]
+    assert total(events) == [150, 0]
+
+
+def test_turns_8ms_apart_are_never_grouped():
+    """O tamanho de cada pacote decide a aceleração do ponteiro no jogo que gira pelo cursor."""
+    now = [0.0]
+    recorder = Recorder(clock=lambda: now[0])
+    recorder.start()
+    turns = [(-4 if index // 25 % 2 else 7, 1) for index in range(100)]
+    for index, (dx, dy) in enumerate(turns):
+        now[0] = index * 0.008 + (0.004 if index % 3 == 1 else 0)  # com 4 ms de tremida
+        recorder.feed(Event(0, "relative", dx=dx, dy=dy, pressed=True))
+    assert [(event.dx, event.dy) for event in recorder.stop() if event.kind == "relative"] == turns
+
+
+def test_stop_hotkey_cuts_when_it_was_pressed_not_when_it_was_handled(monkeypatch):
+    from encore.ui import controller
+    now = [10.0]
+    recorder = Recorder(clock=lambda: now[0])
+    recorder.start()
+    recorder.feed(Event(0, "key", key="vk:87", pressed=True))
+    now[0] = 12.3
+    monkeypatch.setattr(controller.time, "perf_counter", lambda: now[0])
+    app = Mock(recorder=recorder)
+    app.settings.stop_hotkey, app.settings.record_hotkey = "f9", "f8"
+    controller.Controller._hub_hotkey(app, "f8", 0.3)
+    now[0] = 12.5
+    assert recorder.stop()[-1] == Event(pytest.approx(2.0), "wait")
+
+
+def test_capture_problem_is_shown_even_when_nothing_was_recorded():
+    from encore.ui.controller import Controller
+    app = Mock()
+    app.hub.stop_motion.return_value = "Os atalhos pararam"
+    app.recorder.stop.return_value = []
+    app._target.events = []
+    Controller._finish_recording(app, False)
+    assert app.notice.emit.call_args.args == ("Os atalhos pararam", True)
+
+
+def test_first_of_two_stops_is_the_one_that_counts(monkeypatch):
+    from encore.ui import controller
+    now = [100.0]
+    recorder = Recorder(clock=lambda: now[0])
+    recorder.start()
+    recorder.feed(Event(0, "key", key="vk:87", pressed=True))
+    monkeypatch.setattr(controller.time, "perf_counter", lambda: now[0])
+    app = Mock(recorder=recorder, _stops_pressed=0)
+    app.settings.stop_hotkey, app.settings.record_hotkey = "f9", "f8"
+    for now[0], late, combo in ((101.3, 0.3, "f8"), (101.4, 0.1, "f9")):
+        controller.Controller._hub_hotkey(app, combo, late)
+    assert recorder.stop()[-1] == Event(pytest.approx(1.0), "wait")
+
+
+def test_click_before_the_first_movement_still_says_it_was_free():
+    recorder = Recorder(clock=lambda: 0)
+    recorder.start()
+    recorder.feed(Event(0, "button", button="left", pressed=True, locked=False))
+    assert recorder.stop()[0].locked is False

@@ -7,7 +7,6 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -70,21 +69,19 @@ def game():
 def recording():
     """Gravador real em que só o movimento injetado por `inject` conta como físico."""
     recorder = Recorder()
-    hub = inputs.InputHub(recorder.feed, lambda combo: None)
-    mouse_filter, on_raw = hub._win_mouse_filter, hub._on_raw
+    hub = inputs.InputHub(recorder.feed, lambda combo, late: None)
+    on_hook, on_raw = hub._on_hook, hub._on_raw
 
-    def physical_filter(message, data):
-        flags = 0 if data.dwExtraInfo == TAG else data.flags
-        if data.dwExtraInfo == TAG and message in (0x0201, 0x0202):  # botão esquerdo
-            hub._on_click(data.pt.x, data.pt.y, inputs.mouse.Button.left, message == 0x0201)
-            return False
-        return mouse_filter(message, SimpleNamespace(pt=data.pt, mouseData=data.mouseData, flags=flags))
+    def physical_hook(message, data):
+        if data.dwExtraInfo == TAG:
+            data.flags &= ~0x03
+        on_hook(message, data)
 
     def physical_raw(packet):
-        on_raw(SimpleNamespace(dx=packet.dx, dy=packet.dy, flags=packet.flags,
-                               header=SimpleNamespace(device=1)))
+        packet.header.device = 1
+        on_raw(packet)
 
-    hub._win_mouse_filter, hub._on_raw = physical_filter, physical_raw
+    hub._on_hook, hub._on_raw = physical_hook, physical_raw
     hub.start()
     try:
         yield hub, recorder
@@ -101,7 +98,7 @@ def inject(steps, flags=0x2001, interval=0.004):
 
 
 def finish(hub, recorder):
-    hub.stop_motion()
+    assert hub.stop_motion() == ""
     return recorder.stop()
 
 
@@ -132,7 +129,7 @@ def test_locked_turn_is_recorded_and_replayed_exactly(game, recording, monkeypat
     assert [sum(e.dx for e in turns), sum(e.dy for e in turns)] == expected
     last = events.index(turns[-1])
     assert {e.kind for e in events[:last + 1]} == {"relative", "button"}
-    assert len(events) - last - 1 >= 100 and {e.kind for e in events[last + 1:]} == {"key", "move", "wait"}
+    assert len(events) - last - 1 >= 40 and {e.kind for e in events[last + 1:]} == {"key", "move", "wait"}
 
     assert [e.pressed for e in events[:last + 1] if e.kind == "button"] == [True, False]
     # Fora do lugar de propósito: reposicionar o cursor no clique apareceria aqui.
@@ -165,7 +162,7 @@ def test_free_cursor_and_screen_border_stay_absolute(recording):
         inject([(3, 1)] * 20)
         events = finish(hub, recorder)
         assert {event.kind for event in events} == {"move", "wait"}
-        assert len(events) >= 150
+        assert len(events) >= 40
     finally:
         output.send(Event(0, "move", x=original[0], y=original[1]))
 

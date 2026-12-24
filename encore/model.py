@@ -36,6 +36,7 @@ class Event:
     dx: int = 0
     dy: int = 0
     key: str = ""
+    locked: bool | None = None  # no clique e na rolagem: o jogo prendia o cursor? None se não se sabe
 
 
 @dataclass
@@ -142,7 +143,7 @@ def _playback(value: Any) -> Playback:
 def _event(value: Any) -> Event:
     d = _mapping(value)
     expected = {"t", "kind", "x", "y", "button", "pressed", "dx", "dy", "key"}
-    if set(d) != expected:
+    if d.keys() - {"locked"} != expected:
         _fail("Evento inválido")
     t = _number(d["t"], "Tempo")
     kind = _text(d["kind"], "Tipo de evento")
@@ -150,6 +151,8 @@ def _event(value: Any) -> Event:
     button, key = _text(d["button"], "Botão"), _text(d["key"], "Tecla")
     if type(d["pressed"]) is not bool:
         _fail("Estado de tecla inválido")
+    if type(d.get("locked")) not in (bool, type(None)):
+        _fail("Estado do cursor inválido")
     if t < 0 or kind not in ("move", "button", "relative", "scroll", "key", "wait"):
         _fail("Evento inválido")
     if not (-2**31 <= x < 2**31 and -2**31 <= y < 2**31):
@@ -168,7 +171,7 @@ def _event(value: Any) -> Event:
         _fail("Botão inválido")
     if kind == "button" and button == "" or kind == "key" and not key:
         _fail("Evento incompleto")
-    return Event(t, kind, x, y, button, d["pressed"], dx, dy, key)
+    return Event(t, kind, x, y, button, d["pressed"], dx, dy, key, d.get("locked"))
 
 
 def _step(value: Any) -> Step:
@@ -186,9 +189,12 @@ def _step(value: Any) -> Step:
 
 def to_dict(obj: Event | Playback | Profile | Settings) -> dict:
     if isinstance(obj, Event):
-        return {"t": obj.t, "kind": obj.kind, "x": obj.x, "y": obj.y,
+        data = {"t": obj.t, "kind": obj.kind, "x": obj.x, "y": obj.y,
                 "button": obj.button, "pressed": obj.pressed, "dx": obj.dx,
                 "dy": obj.dy, "key": obj.key}
+        if obj.locked is not None:
+            data["locked"] = obj.locked
+        return data
     if isinstance(obj, Playback):
         return asdict(obj)
     if isinstance(obj, Settings):

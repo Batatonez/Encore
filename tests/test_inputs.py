@@ -33,7 +33,12 @@ def distinct_dummy_keys(monkeypatch):
 @pytest.fixture
 def hub():
     events, hotkeys = [], []
-    return inputs.InputHub(events.append, hotkeys.append), events, hotkeys
+    return inputs.InputHub(events.append, lambda combo, late: hotkeys.append(combo)), events, hotkeys
+
+
+def raw_key(listener, vk, scan=0, pressed=True, extended=False, device=1):
+    listener._on_raw_key(SimpleNamespace(
+        vk=vk, scan=scan, flags=2 * extended + (not pressed), late=0, header=SimpleNamespace(device=device)))
 
 
 def tap(listener, key, injected=False):
@@ -79,45 +84,45 @@ def test_windows_scan(vk, mapped, expected):
     assert inputs._windows_scan(vk, lambda _: mapped) == expected
 
 
-def test_windows_filter_uses_vk_even_with_ctrl(hub, monkeypatch):
+def test_windows_raw_key_uses_vk_even_with_ctrl(hub, monkeypatch):
     listener, events, hotkeys = hub
     monkeypatch.setattr(inputs, "_WINDOWS", True)
     listener.set_hotkeys(["ctrl+a", "f8"])
-    listener._on_press(Key.ctrl_r)
-    tap(listener, KeyCode.from_char("\x01", vk=65))
-    listener._on_release(Key.ctrl_r)
-
-    def feed(vk, scan, flags, message):
-        result = listener._win_key_filter(message, SimpleNamespace(vkCode=vk, scanCode=scan, flags=flags))
-        assert result is False
-
-    for flags in (0x10, 0x02):
-        feed(119, 0x42, flags, 0x100)
-        feed(119, 0x42, flags, 0x101)
-    feed(13, 0x1c, 1, 0x104)
-    feed(13, 0x1c, 1, 0x105)
+    raw_key(listener, 17, 0x1D, extended=True)
+    for pressed in (True, False):
+        raw_key(listener, 65, 0x1E, pressed)
+    raw_key(listener, 17, 0x1D, False, extended=True)
+    for pressed in (True, False):
+        raw_key(listener, 119, 0x42, pressed, device=None)  # injetada pelo próprio macro
+        raw_key(listener, 255, 0x2A, pressed, extended=True)  # Shift falso de tecla estendida
+        raw_key(listener, 13, 0x1C, pressed, extended=True)
 
     assert hotkeys == ["ctrl+a"]
     assert events == [
-        Event(0, "key", key=Key.ctrl_r.name, pressed=True),
-        Event(0, "key", key=Key.ctrl_r.name),
-        Event(0, "key", key="vk:57357", pressed=True),
-        Event(0, "key", key="vk:57357"),
+        Event(0, "key", key="ctrl_r", pressed=True), Event(0, "key", key="ctrl_r"),
+        Event(0, "key", key="vk:57357", pressed=True), Event(0, "key", key="vk:57357"),
     ]
 
 
-@pytest.mark.parametrize("vk", [0, 255])
-def test_windows_filter_ignores_invalid_vk(hub, monkeypatch, vk):
-    listener, events, hotkeys = hub
+def test_held_numpad_hotkey_fires_once_with_num_lock_on(hub, monkeypatch):
+    listener, _, hotkeys = hub
     monkeypatch.setattr(inputs, "_WINDOWS", True)
-    listener.set_hotkeys(["f8"])
-    for message in (0x100, 0x101, 0x104, 0x105):
-        result = listener._win_key_filter(
-            message, SimpleNamespace(vkCode=vk, scanCode=0x42, flags=0)
-        )
-        assert result is False
-    assert events == []
-    assert hotkeys == []
+    # O pacote traz End, mas o estado do Windows fica no Num 1.
+    monkeypatch.setattr(inputs, "_windows_key_is_down", {97}.__contains__)
+    listener.set_hotkeys(["vk:97"])
+    for _ in range(3):
+        raw_key(listener, 35, 0x4F)
+    assert hotkeys == ["vk:97"]
+
+
+def test_alt_gr_still_counts_as_ctrl_alt(hub, monkeypatch):
+    listener, _, hotkeys = hub
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    listener.set_hotkeys(["ctrl+alt+a"], emergency="ctrl+alt+q")
+    raw_key(listener, 18, 0x38, extended=True)
+    raw_key(listener, 65, 0x1E)
+    raw_key(listener, 81, 0x10)
+    assert hotkeys == ["ctrl+alt+a", "ctrl+alt+q"]
 
 
 def test_hotkey_exact_once_and_keeps_both_modifier_sides(hub):
@@ -183,10 +188,7 @@ def test_windows_uses_only_async_held_modifiers_for_normal_hotkeys(hub, monkeypa
     listener.set_hotkeys(["f8", "ctrl+f8"])
 
     def feed(vk, pressed=True):
-        listener._win_key_filter(
-            0x100 if pressed else 0x101,
-            SimpleNamespace(vkCode=vk, scanCode=0, flags=0),
-        )
+        raw_key(listener, vk, pressed=pressed)
 
     vk = inputs.VK
     for modifier in (vk.LCONTROL, vk.RCONTROL, vk.RMENU, vk.LWIN):
@@ -253,6 +255,7 @@ def test_listener_lifecycle(hub, monkeypatch):
     keyboards = [Mock(), Mock()]
     mice = [Mock(), Mock()]
     keyboard_listener = Mock(side_effect=keyboards)
+    monkeypatch.setattr(inputs, "_WINDOWS", False)
     monkeypatch.setattr(inputs.keyboard, "Listener", keyboard_listener)
     monkeypatch.setattr(inputs.mouse, "Listener", Mock(side_effect=mice))
 
@@ -335,23 +338,22 @@ def test_windows_emergency_uses_physical_ctrl_after_injected_release(hub, monkey
     monkeypatch.setattr(inputs, "_windows_key_is_down", lambda vk: False)
     listener.set_hotkeys(["f8"], emergency="ctrl+q")
     listener._on_press(Key.ctrl_l)
-    listener._win_key_filter(0x101, SimpleNamespace(vkCode=162, scanCode=0x1D, flags=0x10))
+    raw_key(listener, 162, 0x1D, False, device=None)
     tap(listener, Key.f8)
     listener.capture_hotkey(lambda _: pytest.fail("A emergência tem prioridade"))
-    listener._win_key_filter(0x100, SimpleNamespace(vkCode=81, scanCode=0x10, flags=0))
+    raw_key(listener, 81, 0x10)
     assert hotkeys == ["f8", "ctrl+q"]
 
 
 def test_windows_hotkey_recovers_lost_release_but_ignores_repeat(hub, monkeypatch):
     listener, events, hotkeys = hub
     monkeypatch.setattr(inputs, "_WINDOWS", True)
-    is_down = Mock(side_effect=[True, False])
+    is_down = Mock(side_effect=[True, False, False])
     monkeypatch.setattr(inputs, "_windows_key_is_down", is_down)
     listener.set_hotkeys(["f10"])
-    data = SimpleNamespace(vkCode=inputs.VK.F10, scanCode=0x44, flags=0)
     for _ in range(3):
-        listener._win_key_filter(0x100, data)
-    listener._win_key_filter(0x101, data)
+        raw_key(listener, inputs.VK.F10, 0x44)
+    raw_key(listener, inputs.VK.F10, 0x44, False)
     assert hotkeys == ["f10", "f10"]
     assert events == []
 
@@ -359,20 +361,23 @@ def test_windows_hotkey_recovers_lost_release_but_ignores_repeat(hub, monkeypatc
 def test_windows_repeat_reaches_on_event(hub, monkeypatch):
     listener, events, _ = hub
     monkeypatch.setattr(inputs, "_WINDOWS", True)
-    data = SimpleNamespace(vkCode=inputs.VK.BACK, scanCode=0x0E, flags=0)
-    for message in (0x100, 0x100, 0x101):
-        listener._win_key_filter(message, data)
+    for pressed in (True, True, False):
+        raw_key(listener, inputs.VK.BACK, 0x0E, pressed)
     assert [(event.key, event.pressed) for event in events] == [("backspace", True)] * 2 + [("backspace", False)]
 
 
-def test_fractional_scroll_keeps_independent_remainders_and_discards_injected(hub):
+def test_fractional_scroll_keeps_independent_remainders_and_discards_injected(hub, monkeypatch):
     listener, events, _ = hub
+    listener._raw = Mock()
+    monkeypatch.setattr(inputs, "_lateness", lambda tick: 0)
+    monkeypatch.setattr(inputs, "_windows_clip", lambda: (0, 0, 1920, 1080))
     assert inputs._scroll_steps(-90, 150) == (1, 30)
     assert inputs._scroll_steps(0, -30) == (0, -30)
 
     def wheel(message, delta, flags=0):
-        data = SimpleNamespace(mouseData=(delta & 0xffff) << 16, flags=flags, pt=SimpleNamespace(x=3, y=7))
-        assert listener._win_mouse_filter(message, data) is False
+        data = SimpleNamespace(mouseData=(delta & 0xffff) << 16, flags=flags, time=0,
+                               pt=SimpleNamespace(x=3, y=7))
+        listener._on_hook(message, data)
 
     for _ in range(3):
         wheel(0x020A, 30)
@@ -383,7 +388,8 @@ def test_fractional_scroll_keeps_independent_remainders_and_discards_injected(hu
     wheel(0x020A, -30)
     wheel(0x020E, -30)
     wheel(0x020A, -90)
-    assert events == [Event(0, "scroll", x=3, y=7, dx=-1), Event(0, "scroll", x=3, y=7, dy=-1)]
+    assert events == [Event(0, "scroll", x=3, y=7, dx=-1, locked=False),
+                      Event(0, "scroll", x=3, y=7, dy=-1, locked=False)]
 
 
 def test_modifiers_released(monkeypatch):
@@ -423,6 +429,7 @@ def test_windows_mouse_click_sequence(monkeypatch, needs_correction):
         (-5, -5), (-1, -1) if needs_correction else position,
         position, position, position, position,
     ])
+    click = Event(0, "button", x=0, y=-1, button="left", pressed=True)
     monkeypatch.setattr(inputs, "_WINDOWS", True)
     monkeypatch.setattr(inputs, "_user32", api, raising=False)
     monkeypatch.setattr(inputs, "_windows_cursor_position", cursor)
@@ -435,7 +442,8 @@ def test_windows_mouse_click_sequence(monkeypatch, needs_correction):
     monkeypatch.setattr(inputs.mouse, "Button", Enum("Button", {"left": (4, 2, 0)}))
 
     output = inputs.Output()
-    assert output.send(Event(0, "button", x=0, y=-1, button="left", pressed=True)) == 10.015
+    assert output.send(click) == 10.015
+    output.nudge(click)
     assert output.send(Event(0, "button", x=0, y=-1, button="left")) == 10.020
 
     nudge = ((0x2001, 1, 0, 0), (0x2001, -1, 0, 0))
@@ -448,14 +456,13 @@ def test_windows_mouse_click_sequence(monkeypatch, needs_correction):
         call.send(*nudge),
         call.send((2, 0, 0, 0)),
         call.perf_counter(),
-        call.sleep(0.005),
+        call.SetThreadDpiAwarenessContext(-1),
+        call.SetThreadDpiAwarenessContext(-3),
         call.send(*nudge),
         call.SetThreadDpiAwarenessContext(-1),
         call.SetThreadDpiAwarenessContext(-3),
         call.send((4, 0, 0, 0)),
         call.perf_counter(),
-        call.sleep(0.005),
-        call.send(*nudge),
         call.SetThreadDpiAwarenessContext(-1),
     ]
 
@@ -477,27 +484,24 @@ def test_windows_locked_cursor_is_never_repositioned(monkeypatch):
     output.send(Event(0, "button", x=5, y=5, button="left"), relative=True)
     output.send(Event(0, "scroll", x=5, y=5, dy=1), relative=True)
 
-    packets = [packet for sent in api.send.call_args_list for packet in sent.args]
-    assert packets[0] == (0x2001, 700, -3, 0)
-    assert not any(flags & 0x8000 for flags, *_ in packets)
-    assert sum(dx for _, dx, _, _ in packets[1:]) == 0
+    # Só o que foi gravado: nenhum movimento a mais.
+    assert [packet for sent in api.send.call_args_list for packet in sent.args] == [
+        (0x2001, 700, -3, 0), (2, 0, 0, 0), (4, 0, 0, 0), (0x0800, 0, 0, 120)]
     api.SetCursorPos.assert_not_called()
 
 
 def test_tracked_move_reports_jump_but_not_screen_border(hub, monkeypatch):
     listener, events, _ = hub
-    api = Mock()
-    api.SetThreadDpiAwarenessContext.return_value = 0
     cursor = Mock(side_effect=[(0, 0), (50, 50), (99, 60)])
-    monkeypatch.setattr(inputs, "_user32", api, raising=False)
+    monkeypatch.setattr(inputs, "_lateness", lambda tick: 0)
     monkeypatch.setattr(inputs, "_windows_cursor_position", cursor)
     monkeypatch.setattr(inputs, "_windows_clip", lambda: (0, 0, 100, 100))
     monkeypatch.setattr(inputs, "_windows_off_screen", lambda position: False)
     listener._raw = Mock()
 
     def move(x, y, flags=0):
-        data = SimpleNamespace(pt=SimpleNamespace(x=x, y=y), flags=flags)
-        assert listener._win_mouse_filter(0x0200, data) is False
+        data = SimpleNamespace(pt=SimpleNamespace(x=x, y=y), flags=flags, time=0)
+        listener._on_hook(0x0200, data)
 
     move(3, 4)
     move(1, 1, flags=1)
@@ -512,12 +516,13 @@ def test_tracked_move_reports_jump_but_not_screen_border(hub, monkeypatch):
 
 def test_raw_packets_filter_absolute_empty_and_injected(hub, monkeypatch):
     listener, events, _ = hub
+    listener._raw = Mock()
     clip = [(0, 0, 1920, 1080)]
     monkeypatch.setattr(inputs, "_windows_clip", lambda: clip[0])
 
     def raw(dx, dy, flags=0, device=1):
         listener._on_raw(SimpleNamespace(
-            dx=dx, dy=dy, flags=flags, header=SimpleNamespace(device=device)))
+            dx=dx, dy=dy, flags=flags, buttons=0, late=0, header=SimpleNamespace(device=device)))
 
     raw(5, 5, flags=1)
     raw(0, 0)
@@ -531,19 +536,191 @@ def test_raw_packets_filter_absolute_empty_and_injected(hub, monkeypatch):
 
 
 def test_priority_follows_recording_and_leaves_power_saving(monkeypatch):
-    api = Mock()
+    api, clock = Mock(), Mock()
     states = []
-    api.SetProcessInformation.side_effect = lambda process, kind, data, size: states.append((kind, data))
+
+    def set_information(process, kind, data, size):
+        states.append((kind, data))
+        return data[1] != 5  # o Windows 10 não conhece a opção do relógio
+
+    api.SetProcessInformation.side_effect = set_information
     monkeypatch.setattr(inputs, "_WINDOWS", True)
     monkeypatch.setattr(inputs, "_kernel32", api, raising=False)
+    monkeypatch.setattr(inputs, "_winmm", clock, raising=False)
     monkeypatch.setattr(inputs, "_PowerThrottling", lambda *values: values, raising=False)
     monkeypatch.setattr(inputs, "byref", lambda value: value, raising=False)
     monkeypatch.setattr(inputs, "sizeof", len, raising=False)
     monkeypatch.setattr(inputs, "_RawMouse", Mock())
+    before = sys.getswitchinterval()
     listener = inputs.InputHub(Mock(), Mock())
-    listener.start_motion()
-    assert states == [(4, (1, 1, 0))]
+    assert listener.start_motion() == ""
+    assert states == [(4, (1, 5, 0)), (4, (1, 1, 0))]
+    assert sys.getswitchinterval() < before
     api.SetPriorityClass.assert_called_once_with(-1, 0x8000)
-    listener.stop_motion()
-    assert states[1:] == [(4, (1, 0, 0))]
+    assert listener.stop_motion() == ""
+    assert states[2:] == [(4, (1, 0, 0))]
     assert api.SetPriorityClass.call_args == call(-1, 0x20)
+    assert sys.getswitchinterval() == before
+    assert clock.mock_calls == [call.timeBeginPeriod(1), call.timeEndPeriod(1)]
+
+
+@pytest.fixture
+def recording_hub(hub, monkeypatch):
+    listener, events, _ = hub
+    now = [0.0]
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    monkeypatch.setattr(inputs, "prioritize", Mock())
+    monkeypatch.setattr(inputs, "_RawMouse", Mock())
+    monkeypatch.setattr(inputs, "_lateness", lambda tick: 0)
+    monkeypatch.setattr(inputs, "_windows_clip", lambda: None)
+    monkeypatch.setattr(inputs, "_windows_cursor_position", lambda: (0, 0))
+    monkeypatch.setattr(inputs, "_stopped_by_border", lambda *_: False)
+    monkeypatch.setattr(inputs, "perf_counter", lambda: now[0])
+    listener.start_motion()
+
+    def raw(dx=1, buttons=0):
+        listener._on_raw(SimpleNamespace(dx=dx, dy=0, flags=0, buttons=buttons, late=0,
+                                         header=SimpleNamespace(device=1)))
+
+    def hook(message, flags=0, data=0):
+        listener._on_hook(message, SimpleNamespace(
+            pt=SimpleNamespace(x=4, y=5), flags=flags, time=0, mouseData=data))
+
+    return listener, events, now, raw, hook
+
+
+def test_hook_buttons_keep_position_and_drain_keys_first(recording_hub):
+    listener, events, _, raw, hook = recording_hub
+    listener._raw.drain.side_effect = lambda: listener._handle_key("vk:65", "a", True)
+    for message, data in ((0x0204, 0), (0x020C, 2 << 16)):
+        hook(message, data=data)
+    raw(0, 0x04)
+    raw(0, 0x200)
+    hook(0x0201, flags=1)  # injetado
+    assert [event for event in events if event.kind == "button"] == [
+        Event(0, "button", x=4, y=5, button="right", pressed=True, locked=False),
+        Event(0, "button", x=4, y=5, button="x2", locked=False)]
+    assert [event.kind for event in events] == ["key", "button", "key", "button", "key"]
+    assert listener.stop_motion() == ""
+
+
+def test_removed_hook_is_replaced_and_reported(recording_hub):
+    listener, _, now, raw, hook = recording_hub
+    hook(0x0200)
+    raw()
+    now[0] = 60  # mouse parado não é hook morto
+    raw()
+    hook(0x0200)
+    listener._raw.hook_again.assert_not_called()
+    for _ in range(20):
+        now[0] += 0.05
+        raw()
+    listener._raw.hook_again.assert_called_once_with()
+    assert "Confira o macro" in listener.stop_motion()
+
+
+def test_click_the_hook_never_saw_is_reported(recording_hub):
+    listener, _, _, raw, hook = recording_hub
+    raw(0, 0x01)
+    hook(0x0201)
+    raw(0, 0x02)
+    assert "Confira o macro" in listener.stop_motion()
+
+
+def test_missing_mouse_capture_is_reported(recording_hub, monkeypatch):
+    listener = recording_hub[0]
+    listener.stop_motion()
+    for hook, registered in ((None, True), (1, False)):
+        raw = Mock(hook=hook)
+        raw.start.return_value = registered
+        monkeypatch.setattr(inputs, "_RawMouse", Mock(return_value=raw))
+        assert "não liberou o mouse" in listener.start_motion()
+        listener.stop_motion()
+
+
+def test_refused_input_raises(monkeypatch):
+    class Entry(type):
+        def __mul__(cls, count):
+            return lambda *items: items
+
+    monkeypatch.setattr(inputs, "SendInput", lambda count, *_: count - 1, raising=False)
+    monkeypatch.setattr(inputs, "INPUT", Entry("INPUT", (), {}), raising=False)
+    monkeypatch.setattr(inputs, "sizeof", lambda _: 1, raising=False)
+    with pytest.raises(OSError, match="administrador"):
+        inputs._send_inputs(1, 2)
+
+
+def test_click_tells_whether_the_cursor_is_still_clipped(recording_hub, monkeypatch):
+    _, events, _, _, hook = recording_hub
+    monkeypatch.setattr(inputs, "_windows_clip", lambda: (4, 5, 5, 6))
+    hook(0x0201)
+    monkeypatch.setattr(inputs, "_windows_clip", lambda: (0, 0, 1920, 1080))
+    hook(0x0202)
+    hook(0x020A, data=120 << 16)
+    assert [event.locked for event in events] == [True, False, False]
+
+
+def test_capture_stays_usable_until_its_thread_ends(recording_hub):
+    listener, events, now, raw, hook = recording_hub
+    capture = listener._raw
+
+    def last_events():
+        hook(0x0201)
+        raw(0, 0x01)
+        for _ in range(20):
+            now[0] += 0.05
+            raw()
+        return True
+
+    capture.stop.side_effect = last_events
+    listener.stop_motion()
+    capture.drain.assert_called_once_with()
+    capture.hook_again.assert_called_once_with()
+    assert events[0].kind == "button"
+    hook(0x0201)  # uma thread que passou do prazo não quebra
+    assert events[-1].kind == "button"
+
+
+def test_capture_thread_that_does_not_end_is_reported(recording_hub):
+    listener = recording_hub[0]
+    listener._raw.stop.return_value = False
+    assert "Confira o macro" in listener.stop_motion()
+
+
+def test_hotkey_carries_how_late_it_arrived(monkeypatch):
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    pressed = []
+    listener = inputs.InputHub(Mock(), lambda *args: pressed.append(args))
+    listener.set_hotkeys(["f8"], emergency="f9")
+    for vk in (119, 120):
+        listener._on_raw_key(SimpleNamespace(vk=vk, scan=0, flags=0, late=0.3, header=SimpleNamespace(device=1)))
+    assert pressed == [("f8", 0.3), ("f9", 0.3)]
+
+
+@pytest.mark.parametrize("retry, restart", [(True, None), (False, True), (False, False)])
+def test_keyboard_that_does_not_come_back_is_restarted_or_reported(recording_hub, monkeypatch, retry, restart):
+    listener = recording_hub[0]
+    keys, fresh = Mock(), Mock()
+    keys.register.side_effect = [False, retry]
+    fresh.start.return_value = restart
+    monkeypatch.setattr(inputs, "_RawInput", Mock(return_value=fresh))
+    listener._keys = keys
+    if retry or restart:
+        assert listener.stop_motion() == ""
+    else:
+        with pytest.raises(OSError, match="atalhos pararam"):
+            listener.stop_motion()
+    assert listener._keys is (keys if retry else fresh if restart else None)
+    assert keys.stop.called is not retry
+
+
+def test_no_new_recording_while_the_old_capture_is_alive(recording_hub):
+    listener = recording_hub[0]
+    old = listener._raw
+    old.stop.return_value = False
+    listener.stop_motion()
+    with pytest.raises(OSError, match="Tente de novo"):
+        listener.start_motion()
+    assert listener._raw is None
+    old.alive = False
+    assert listener.start_motion() == ""

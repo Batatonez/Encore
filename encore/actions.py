@@ -1,15 +1,23 @@
 """Eventos agrupados em ações que uma pessoa reconhece, e as edições de volta para eventos."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
+from operator import attrgetter
 
 from .model import Event
 
 # Meio segundo parado já se nota; menos que isso é só o ritmo normal entre cliques e teclas.
 # O mesmo limite separa apertar de segurar.
 PAUSE_SECONDS = 0.5
+_REST = attrgetter(*(field.name for field in fields(Event) if field.name != "t"))
+SHORTEST_SECONDS = 0.05  # um aperto mais curto que isto o jogo pode nem ver
 _DRAG_PIXELS = 8  # menos que isso é a mão tremendo no clique
-_LOCKED_SECONDS = 0.05  # até aqui após um giro, o player clica sem reposicionar o cursor
-_NEAR_SECONDS = 0.51  # o mesmo a 10x, a maior velocidade, com folga para a conta com frações
+
+
+def _modes(event: Event, gap: float) -> tuple[bool, bool]:
+    """Se o player trata o cursor como preso neste clique, a 1x e a 10x. `gap` é o tempo desde o giro."""
+    if event.locked is not None:
+        return event.locked, event.locked
+    return gap < 0.05, gap / 10 < 0.05
 
 
 @dataclass(slots=True)
@@ -22,12 +30,19 @@ class Action:
     x: int = 0
     y: int = 0
     first: int = -1  # índice do evento que abre a ação; na espera, do último antes dela
-    last: int = -1  # na espera, índice do evento que a encerra
+    last: int = -1  # índice do evento que encerra a espera ou o aperto
     held: tuple[tuple[str, str], ...] = ()  # na espera, o que continua apertado
 
     @property
     def seconds(self) -> float:
         return self.end - self.start
+
+    @property
+    def control(self) -> tuple[str, str]:
+        """O que a ação ocupa: duas com o mesmo controle nunca acontecem juntas."""
+        if self.kind in ("key", "button", "drag"):
+            return "button" if self.kind == "drag" else self.kind, self.name
+        return self.kind, ""
 
 
 class Timeline:
@@ -37,6 +52,7 @@ class Timeline:
         self.events = events
         self.actions: list[Action] = []
         self._owner: list[int] = [-1] * len(events)  # ação dona de cada evento; -1 se nenhuma
+        self._open: list[Action] = []  # apertos que o macro não solta, na ordem em que o player solta
         self._group()
         if not self.actions:
             self.events = []
@@ -72,19 +88,19 @@ class Timeline:
                         owner[index] = held[control].id
                     continue
             t = event.t
+            following = events[index + 1] if index + 1 < len(events) else event
             if t - now >= PAUSE_SECONDS:
                 pause(index, control if not event.pressed else None)
             previous, now = index, t
 
             if kind == "move" or kind == "relative":
                 if kind == "move":
-                    if button is not None:
-                        owner[index] = button.id  # faz parte do clique ou do arrasto
-                        continue
-                    following = events[index + 1] if index + 1 < len(events) else event
                     if (following.kind in ("button", "scroll") and following.t == t
                             and following.x == event.x and following.y == event.y):
                         continue  # posiciona o clique seguinte, que fica com ele
+                    if button is not None:
+                        owner[index] = button.id  # faz parte do clique ou do arrasto
+                        continue
                 wanted = "move" if kind == "move" else "turn"
                 if motion is None or motion.kind != wanted or t - motion.end >= PAUSE_SECONDS:
                     motion = add(wanted, index, t)
@@ -108,21 +124,22 @@ class Timeline:
                         motion = None
             else:
                 action = held.pop(control)
-                action.end = t
+                action.end, action.last = t, index
                 if kind == "button":
                     if max(abs(event.x - action.x), abs(event.y - action.y)) >= _DRAG_PIXELS:
                         action.kind = "drag"
                     button = next((held[c] for c in reversed(held) if c[0] == "button"), None)
             owner[index] = action.id
-            if kind != "key" and index and owner[index - 1] == -1 and events[index - 1].kind == "move":
+            if kind != "key" and index and owner[index - 1] == -1 and events[index - 1].kind in ("move", "relative"):
                 owner[index - 1] = action.id
 
         if events:
             end = events[-1].t
             if end - now >= PAUSE_SECONDS:
                 pause(len(events) - 1, next(reversed(held), None))
-            for action in held.values():  # o player solta no fim
-                action.end = end
+            self._open = list(reversed(held.values()))
+            for number, action in enumerate(self._open):  # o player solta no fim
+                action.end, action.last = end, len(events) + number
 
     def without(self, rows) -> "Timeline":
         """Apaga ações. O resto continua no mesmo tempo; só uma espera apagada encurta o macro."""
@@ -135,45 +152,78 @@ class Timeline:
     def with_wait(self, row: int, seconds: float) -> "Timeline":
         return self._edited(set(), {self.actions[row].id: seconds})
 
+    def limits(self, row: int) -> tuple[float, float]:
+        """Até onde a ação pode ir sem passar por cima da vizinha que usa o mesmo controle."""
+        actions, control = self.actions, self.actions[row].control
+        before = next((actions[i].end for i in range(row - 1, -1, -1)
+                       if actions[i].control == control), 0.0)
+        after = next((actions[i].start for i in range(row + 1, len(actions))
+                      if actions[i].control == control), float("inf"))
+        return before, after
+
+    def moved(self, row: int, start: float) -> tuple["Timeline", int]:
+        """Muda o momento de uma ação, e só dela. Devolve também a linha nova da ação."""
+        low, high = self.limits(row)
+        action = self.actions[row]
+        start = max(low, min(start, high - action.seconds))
+        # Os limites valem por evento porque a conta com frações pode passar deles.
+        return self._placed(row, lambda index, t: max(low, min(start + (t - action.start), high)))
+
+    def resized(self, row: int, seconds: float) -> tuple["Timeline", int]:
+        """Muda quanto tempo uma tecla ou um botão fica apertado."""
+        action = self.actions[row]
+        start, last = action.start, action.last
+        end = min(start + max(seconds, min(SHORTEST_SECONDS, action.seconds)), self.limits(row)[1])
+        ratio = (end - start) / action.seconds if action.seconds else 0.0
+
+        def place(index: int, t: float) -> float | None:
+            if index == last:
+                return end
+            if action.kind == "key":
+                return t if t <= end else None  # repetição automática não faz falta
+            return min(start + (t - start) * ratio, end)  # o caminho do arrasto continua inteiro
+
+        return self._placed(row, place)
+
+    def _placed(self, row: int, place) -> tuple["Timeline", int]:
+        """Põe cada evento da ação no tempo dado por place; None tira o evento."""
+        x, y = next(((e.x, e.y) for e in reversed(self.events)
+                     if e.kind in ("move", "button", "scroll")), (0, 0)) if self._open else (0, 0)
+        end = self.events[-1].t
+        # Sem uma soltura escrita, esticar o macro esticaria também o que ficou apertado.
+        events = self.events + [
+            Event(end, "key", key=a.name) if a.kind == "key"
+            else Event(end, "button", x, y, a.name, locked=self._ends_locked(a))
+            for a in self._open]
+        owner = self._owner + [action.id for action in self._open]
+        times: list[float | None] = []
+        for index, event in enumerate(events):
+            t = event.t
+            if owner[index] == row:
+                t = place(index, t)
+            elif event.kind == "wait" or owner[index] == -1 and event.kind in ("key", "button"):
+                t = None  # soltura sem aperto: poderia soltar a tecla que passou para antes dela
+            times.append(t)
+        return self._rebuilt(events, owner, times, end, self.actions[row].first)
+
+    def _ends_locked(self, action: Action) -> bool:
+        """Como o player trata, no fim, a soltura do botão que o macro deixou apertado."""
+        last = next((e for e in reversed(self.events) if e.kind in ("move", "relative")), None)
+        turned = last.t if last is not None and last.kind == "relative" else float("-inf")
+        return _modes(self.events[action.first], action.start - turned)[0]
+
     def _edited(self, removed: set[int], waits: dict[int, float]) -> "Timeline":
         events, owner = self.events, self._owner
-        result: list[Event] = []
+        times: list[float | None] = [None] * len(events)
         shift = last = 0.0
-        turned = kept_turned = None  # hora do último giro, antes e depois da edição
-        nearest = 0.0  # quanto o giro estava antes do clique; sem giro, qualquer distância é nova
 
         def copy(start: int, stop: int, limit: float = float("inf")) -> None:
-            nonlocal last, turned, kept_turned, nearest
+            nonlocal last
             for index in range(start, stop):
-                event = events[index]
-                kind, t = event.kind, event.t
-                locked = False
-                if kind == "relative":
-                    turned = t
-                elif kind == "move":
-                    turned = None
-                elif kind == "button" or kind == "scroll":
-                    nearest = float("inf") if turned is None else t - turned
-                    locked = nearest < _LOCKED_SECONDS
-                if owner[index] in removed or t > limit:
-                    continue
-                if shift or t < last:
+                t = events[index].t
+                if owner[index] not in removed and t <= limit:
                     # max: a conta com frações não pode deixar um tempo antes do anterior.
-                    t = max(t + shift, last)
-                    event = Event(t, kind, event.x, event.y, event.button, event.pressed,
-                                  event.dx, event.dy, event.key)
-                last = t
-                if kind == "relative":
-                    kept_turned = t
-                elif kind == "move":
-                    kept_turned = None
-                elif (kept_turned is not None and not locked and (kind == "button" or kind == "scroll")
-                      and t - kept_turned < min(_NEAR_SECONDS, nearest - 1e-6)):
-                    # A edição aproximou o giro do clique, e em alguma velocidade o player
-                    # deixaria de levar o cursor ao lugar.
-                    result.append(Event(t, "move", event.x, event.y))
-                    kept_turned = None
-                result.append(event)
+                    times[index] = last = max(t + shift, last)
 
         done = 0
         for wait in (self.actions[id] for id in sorted(waits)):
@@ -183,8 +233,53 @@ class Timeline:
             shift += waits[wait.id] - wait.seconds
             done = wait.last
         copy(done, len(events))
+        return self._rebuilt(events, owner, times, events[-1].t + shift)[0]
 
-        end = events[-1].t + shift
-        if last < end:
+    def _rebuilt(self, events: list[Event], owner: list[int], times: list[float | None],
+                 end: float, followed: int = -1) -> tuple["Timeline", int]:
+        """Monta o macro com os tempos novos (None tira o evento). O clique não muda de lugar."""
+        # Só macro antigo tem clique que não diz se o cursor estava preso. Nele, o que outra edição
+        # já escreveu também é suposição e se reavalia: anota como cada clique era tocado.
+        guessed = any(e.locked is None for e in events if e.kind in ("button", "scroll"))
+        old: dict[int, tuple[tuple[bool, bool], int]] = {}
+        turned, placed = float("-inf"), -1  # placed: o último evento que diz onde está o cursor
+        for index, event in enumerate(events):
+            if event.kind == "relative":
+                turned = event.t
+            elif event.kind in ("move", "button", "scroll"):
+                if event.kind == "move":
+                    turned = float("-inf")
+                else:
+                    old[index] = _modes(event, event.t - turned), placed
+                placed = index
+
+        result: list[Event] = []
+        turned, placed = float("-inf"), -1
+        turns: list[int] = []  # os giros desde placed
+        found = -1
+        # No empate vale a ordem gravada: solta a tecla antes de apertar de novo.
+        for index in sorted((i for i, t in enumerate(times) if t is not None), key=times.__getitem__):
+            event, t = events[index], times[index]
+            if t != event.t:
+                event = Event(t, *_REST(event))
+            if event.kind == "relative":
+                turned = t
+                turns.append(index)
+            elif event.kind in ("move", "button", "scroll"):
+                if event.kind == "move":
+                    turned = float("-inf")
+                else:
+                    modes, before = old[index]
+                    if guessed and (before != placed or not all(before < turn < index for turn in turns)):
+                        modes = False, False  # o cursor já não está onde estava: vai ao lugar gravado
+                    if _modes(event, t - turned) != modes:
+                        event = replace(event, locked=modes[0])
+                placed, turns = index, []
+            if index == followed:
+                found = len(result)
+            result.append(event)
+
+        if not result or result[-1].t < end:
             result.append(Event(end, "wait"))  # apagar o final não muda a duração do ciclo
-        return Timeline(result)
+        timeline = Timeline(result)
+        return timeline, timeline._owner[found] if found >= 0 else -1
