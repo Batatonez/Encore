@@ -118,9 +118,9 @@ class Player:
                     continue
                 if event.kind in ("move", "relative"):
                     turned_at = event.t if event.kind == "relative" else None
-                # Parado há alguns quadros, o cursor já está no lugar gravado do clique,
-                # e Output só o reposiciona se não estiver.
-                relative = turned_at is not None and (event.t - turned_at) / speed < 0.05
+                # O cursor só fica livre após 0,05 s tanto no tempo gravado quanto no real.
+                interval = event.t - turned_at if turned_at is not None else 0
+                relative = turned_at is not None and min(interval, interval / speed) < 0.05
                 if event.kind in ("move", "button", "scroll"):
                     position = (event.x, event.y)
                 if event.kind in ("key", "button"):

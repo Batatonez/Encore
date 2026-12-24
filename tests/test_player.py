@@ -411,3 +411,25 @@ def test_click_after_turn_has_settled_goes_to_recorded_position():
                  Event(0.08, "button", x=5, button="left")], Playback())
     player.wait(5)
     assert marks == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    ("interval", "speed", "relative"),
+    [(0.03, 0.5, True), (0.03, 1, True), (0.03, 10, True),
+     (0.2, 1, False), (0.2, 10, True)],
+)
+def test_click_reposition_threshold_uses_recorded_and_real_time(interval, speed, relative):
+    marks = []
+
+    class RelativeOutput:
+        def send(self, event, relative=False):
+            if event.kind == "button" and event.pressed:
+                marks.append(relative)
+
+    player = Player(RelativeOutput())
+    player.play(
+        [Event(0, "relative", dx=1), Event(interval, "button", x=5, button="left", pressed=True)],
+        Playback(speed=speed, count=1),
+    )
+    player.wait(5)
+    assert marks == [relative]
