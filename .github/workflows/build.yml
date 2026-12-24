@@ -112,10 +112,10 @@ jobs:
 
           try {
             $encoreIds = @((Get-Process Encore -ErrorAction SilentlyContinue).Id)
-            $shellId = [EncoreWindows]::ProcessId([EncoreWindows]::GetShellWindow())
+            $shellPid = [EncoreWindows]::ProcessId([EncoreWindows]::GetShellWindow())
             foreach ($hwnd in [EncoreWindows]::TopLevel()) {
               $windowPid = [EncoreWindows]::ProcessId($hwnd)
-              if ($windowPid -ne $shellId -and $windowPid -ne $PID -and
+              if ($windowPid -ne $shellPid -and $windowPid -ne $PID -and
                   $windowPid -notin $encoreIds -and [EncoreWindows]::IsWindowVisible($hwnd)) {
                 [void][EncoreWindows]::ShowWindow($hwnd, [EncoreWindows]::SW_MINIMIZE)
               }
