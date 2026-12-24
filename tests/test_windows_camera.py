@@ -123,6 +123,7 @@ def test_locked_turn_is_recorded_and_replayed_exactly(game, recording, monkeypat
     assert game.settled_total() == expected
     game.ask("free")
     recorder.feed(Event(0, "key", key="shift_l", pressed=True))  # a tecla que solta
+    recorder.feed(Event(0, "key", key="shift_l", pressed=False))
     free_steps = [(1, 0), (0, 1), (2, 1)] * 40
     inject(free_steps)
     events = finish(hub, recorder)
