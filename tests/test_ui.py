@@ -11,7 +11,7 @@ from PySide6.QtCore import QDeadlineTimer, QPoint, QRect, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QWidget
 
-from encore.model import Event, Playback, Profile, Settings
+from encore.model import Event, Playback, Profile, Settings, Step
 from encore.ui import style
 from encore.ui.app import prepare
 from encore.ui.controller import Controller, State, format_hotkey
@@ -132,8 +132,10 @@ class FakePlayer:
         self.playing = None
         self.calls = []
 
-    def play(self, events, playback, start_profile=None):
+    def play(self, events, playback, start_profile=None, steps=()):
         self.calls.append("play")
+        self.steps = steps
+        self.position = (0, 1)
         self.playing = events
         self.start_profile = start_profile
 
@@ -585,9 +587,9 @@ def test_emergency_while_saving_does_not_let_the_macro_start(control):
 def test_emergency_during_play_call_still_stops(control):
     play = control.player.play
 
-    def play_and_forget_the_stop(events, playback, start_profile):
+    def play_and_forget_the_stop(*args):
         control.hub.press("f10")
-        play(events, playback, start_profile)
+        play(*args)
 
     control.player.play = play_and_forget_the_stop
     control.toggle_play()
@@ -852,3 +854,134 @@ def test_start_profile_skips_empty_or_missing_reference(control, missing):
     control.toggle_play()
     assert control.player.start_profile is None
     assert control.cycle == 1
+
+
+@pytest.fixture
+def sequence(control):
+    """Login 10 vezes, depois Pedidos 1 vez."""
+    login, orders = control.profiles
+    control.new_sequence()
+    control.set_steps(control.current, [Step(login.id, 10), Step(orders.id)])
+    return control.current
+
+
+def pick(window, button, position):
+    """Abre a lista pelo teclado e escolhe a opção de número `position`."""
+    texts = []
+
+    def choose():
+        menu = window.findChild(QMenu)
+        texts.extend(action.text() for action in menu.actions())
+        for _ in range(position):
+            QTest.keyClick(menu, Qt.Key.Key_Down)
+        QTest.keyClick(menu, Qt.Key.Key_Return)
+
+    QTimer.singleShot(25, choose)
+    QTest.keyClick(button, Qt.Key.Key_Space)
+    settle()
+    return texts
+
+
+def test_sequence_is_built_with_the_keyboard(window, control):
+    login, orders = control.profiles
+    window._new_sequence()
+    sequence = control.current
+    assert (sequence.name, sequence.steps) == ("Sequência 1", [])
+    assert window.focusWidget() is window.add_step
+    assert pick(window, window.add_step, 1) == ["Login", "Pedidos"]  # sem a própria sequência
+    pick(window, window.add_step, 1)
+    pick(window, window.step_rows[1].picker, 2)
+    window.step_rows[0].count.spin.setValue(10)
+    assert sequence.steps == [Step(login.id, 10), Step(orders.id)]
+
+    window.step_rows[0].down.setFocus()
+    QTest.keyClick(window.step_rows[0].down, Qt.Key.Key_Space)
+    assert sequence.steps == [Step(orders.id), Step(login.id, 10)]
+    assert window.focusWidget() is window.step_rows[1].up  # no fim, só dá para subir
+    window.step_rows[1].trash.setFocus()
+    QTest.keyClick(window.step_rows[1].trash, Qt.Key.Key_Space)
+    assert sequence.steps == [Step(orders.id)]
+    assert window.focusWidget() is window.step_rows[0].trash
+    control.save_pending()
+    assert sequence.id in control.store.saved
+
+
+def test_sequence_panel_hides_what_belongs_to_a_macro(window, control, sequence):
+    macro_only = (window.edit_button, window.speed, window.export_button)
+    assert all(not widget.isVisibleTo(window.panel_content) for widget in macro_only)
+    assert window.add_step.isVisibleTo(window.panel_content)
+    assert window.figure.text() == "0:01"
+    control.select(control.profiles[0].id)
+    assert all(widget.isVisibleTo(window.panel_content) for widget in macro_only)
+    assert not window.add_step.isVisibleTo(window.panel_content)
+    control.set_start_profile(sequence.id)
+    assert control.current.start_profile_id == ""
+
+
+def test_sequence_plays_its_steps_and_shows_where_it_is(window, control, sequence):
+    login, orders = control.profiles[:2]
+    control.set_start_profile(orders.id)
+    control.toggle_play()
+    assert control.player.steps == [(login, 10), (orders, 1)]
+    assert control.player.start_profile is orders
+    assert window.status.text() == "Iniciando"
+    control.player.position = (0, 3)
+    run_in_thread(control.player.on_progress, 2)
+    settle()
+    # Sem fonte, como no Windows offscreen, a barra corta o texto e a dica traz ele inteiro.
+    assert "Ciclo 2: Login" in (window.status.text(), window.status.toolTip()[4:-5])
+    assert window.figure.text() == "3 de 10"
+    login.name = "Farm da mina de diamante " * 2 + "completo"
+    window.refresh()
+    assert window.status.text() != f"Ciclo 2: {login.name}"
+    assert window.status.toolTip() == f"<qt>Ciclo 2: {login.name}</qt>"
+    control.set_steps(sequence, [])
+    assert len(sequence.steps) == 2  # nada muda enquanto toca
+
+
+def test_sequence_skips_empty_steps_and_refuses_to_play_nothing(window, control, sequence):
+    login, orders = control.profiles[:2]
+    login.events = []
+    control.changed.emit()
+    assert window.summary.text().endswith("1 sem macro")
+    control.toggle_play()
+    assert control.player.steps == [(orders, 1)]
+    control.toggle_play()
+    settle()
+    orders.events = []
+    control.toggle_play()
+    assert control.state is State.IDLE
+    assert "Nenhum perfil desta sequência tem macro" in control.notices[-1][0]
+    control.set_steps(sequence, [])
+    control.toggle_play()
+    assert control.state is State.IDLE
+    assert "não tem passos" in control.notices[-1][0]
+
+
+def test_deleting_a_used_profile_warns_and_removes_the_step(window, control, sequence):
+    login, orders = control.profiles[:2]
+    control.confirm = lambda *question: control.questions.append(question) or True
+    control.duplicate_profile()
+    copy = control.current
+    assert copy.steps == sequence.steps and copy.steps is not sequence.steps
+    control.delete_profile()
+    assert "Os perfis dela continuam" in control.questions[-1][1]
+    control.select(login.id)
+    control.delete_profile()
+    assert "Ele também sai de: Sequência 1." in control.questions[-1][1]
+    assert sequence.steps == [Step(orders.id)]
+    control.select(orders.id)
+    control.delete_profile()
+    assert control.current is sequence and sequence.steps == []
+    assert not window.add_step.isEnabled()
+
+
+def test_recording_with_a_sequence_selected_creates_a_profile(control, sequence):
+    control.recorder.events = CLICK
+    record(control)
+    assert control.shown_name == "Macro 1"
+    control.toggle_record()
+    assert not control.questions
+    assert (control.current.name, control.current.steps) == ("Macro 1", None)
+    assert len(sequence.steps) == 2 and not sequence.events
+    assert "Macro 1" in control.notices[-1][0]
