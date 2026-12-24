@@ -1,5 +1,6 @@
 """Estados do Encore: liga gravador, repetidor, atalhos e disco à janela."""
 
+import gc
 import re
 import time
 from dataclasses import replace
@@ -71,6 +72,7 @@ class Controller(QObject):
     changed = Signal()
     cycle_changed = Signal()
     notice = Signal(str, bool)  # texto, é erro
+    about_to_play = Signal()  # o editor aplica o tempo que está sendo digitado
     emergency = Signal()  # a janela fecha a pergunta que estiver aberta
     ready_to_close = Signal()
 
@@ -404,6 +406,8 @@ class Controller(QObject):
         self.changed.emit()
 
     def _begin_recording(self) -> None:
+        # Cada coleta completa percorreria tudo que já foi gravado e atrasaria o hook.
+        gc.disable()
         self.hub.start_motion()
         self._recording_since = time.monotonic()
         self.recorder.start()
@@ -417,6 +421,7 @@ class Controller(QObject):
 
     def _finish_recording(self, drop_last_click: bool) -> None:
         self.hub.stop_motion()
+        gc.enable()
         events = self.recorder.stop(drop_last_click=drop_last_click)[:MAX_EVENTS]
         target, self._target = self._target, None
         self.state = State.IDLE
@@ -449,6 +454,7 @@ class Controller(QObject):
                              if self.current else "Grave um macro primeiro", False)
         else:
             self.cancel_capture()
+            self.about_to_play.emit()
             self.save_pending()
             if self._stop_pending:
                 return
@@ -604,6 +610,11 @@ class Controller(QObject):
             return
         self.current.start_profile_id = profile_id
         self._save_soon(self.current)
+        self.changed.emit()
+
+    def set_events(self, profile: Profile, events: list[Event]) -> None:
+        profile.events = events
+        self._save_soon(profile)
         self.changed.emit()
 
     def set_playback(self, **values) -> None:

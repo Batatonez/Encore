@@ -11,24 +11,18 @@ from PySide6.QtWidgets import (
 
 from encore.ui import style
 from encore.ui.controller import Controller, State, duration, format_hotkey
+from encore.ui.editor import Editor
 from encore.ui.widgets import (
     ConfirmDialog, HotkeyField, IconButton, NameEdit, ProfileDelegate, Segmented, Stepper,
-    Switch, format_time, label, paint_window, restyle, tip,
+    Switch, format_time, label, line, paint_window, restyle, tip,
 )
 
 WIDTH = 560
 BAR_HEIGHT = 60
-PANEL_HEIGHT = 484
+PANEL_HEIGHT = 528
 FILE_FILTER = "Perfil do Encore (*.json)"
 SPEEDS = [("0,5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("5x", 5.0), ("10x", 10.0)]
 MODES = [("Quantidade", "count"), ("Tempo", "time"), ("Sem parar", "forever")]
-
-
-def _line(vertical: bool = False) -> QFrame:
-    line = QFrame()
-    line.setStyleSheet(f"background: {style.LINE};")
-    line.setFixedWidth(1) if vertical else line.setFixedHeight(1)
-    return line
 
 
 def _scrolling(content: QWidget) -> QScrollArea:
@@ -170,7 +164,7 @@ class Window(QWidget):
         column = QVBoxLayout(self.notice_bar)
         column.setContentsMargins(1, 0, 1, 0)
         column.setSpacing(0)
-        column.addWidget(_line())
+        column.addWidget(line())
         column.addLayout(row)
         self.notice_bar.hide()
         return self.notice_bar
@@ -187,6 +181,10 @@ class Window(QWidget):
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_profiles())
         self.pages.addWidget(self._build_settings())
+        self.editor = Editor(self.controller)
+        self.editor.closed.connect(self._editor_closed)
+        self.pages.addWidget(self.editor)
+        self.tab_bar = QWidget()
         tabs = QHBoxLayout()
         tabs.setContentsMargins(12, 8, 12, 8)
         tabs.setSpacing(4)
@@ -199,13 +197,17 @@ class Window(QWidget):
             tabs.addWidget(tab)
         tabs.addStretch()
         self.tabs.idClicked.connect(self.pages.setCurrentIndex)
+        above = QVBoxLayout(self.tab_bar)
+        above.setContentsMargins(0, 0, 0, 0)
+        above.setSpacing(0)
+        above.addLayout(tabs)
+        above.addWidget(line())
 
         column = QVBoxLayout(content)
         column.setContentsMargins(1, 0, 1, 1)
         column.setSpacing(0)
-        column.addWidget(_line())
-        column.addLayout(tabs)
-        column.addWidget(_line())
+        column.addWidget(line())
+        column.addWidget(self.tab_bar)
         column.addWidget(self.pages, 1)
 
         self._animation = QVariantAnimation(self)
@@ -257,6 +259,13 @@ class Window(QWidget):
             button.clicked.connect(lambda _=False, action=action: action())
             header.addWidget(button)
         self.summary = label(role="muted", size=12)
+
+        self.edit_button = QPushButton("Editar ações")
+        self.edit_button.setIcon(style.icon("list"))
+        self.edit_button.setFont(style.font())
+        self.edit_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.edit_button.setAccessibleDescription("Ver, apagar e mudar o tempo do que o macro faz")
+        self.edit_button.clicked.connect(lambda: self._open_editor())
 
         self.speed_presets = Segmented(SPEEDS, "Velocidade")
         self.speed_presets.chosen.connect(lambda value: c.set_playback(speed=value))
@@ -320,6 +329,8 @@ class Window(QWidget):
         right.setSpacing(0)
         right.addLayout(header)
         right.addWidget(self.summary)
+        right.addSpacing(12)
+        right.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignLeft)
         right.addSpacing(16)
         right.addWidget(label("Velocidade", "secondary"))
         right.addSpacing(8)
@@ -353,7 +364,7 @@ class Window(QWidget):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
         row.addWidget(side)
-        row.addWidget(_line(vertical=True))
+        row.addWidget(line(vertical=True))
         row.addWidget(self.detail_stack, 1)
         return page
 
@@ -382,7 +393,7 @@ class Window(QWidget):
         ]
         for index, (title, hint, control) in enumerate(rows):
             if index:
-                column.addWidget(_line())
+                column.addWidget(line())
             holder = QWidget()
             holder.setFixedHeight(64)
             row = QHBoxLayout(holder)
@@ -448,6 +459,7 @@ class Window(QWidget):
             self._clock.stop()
         self._refresh_list()
         self._refresh_detail()
+        self.editor.sync()
         for field, widget in self.hotkeys.items():
             widget.show_state(format_hotkey(getattr(settings, field)), c.capturing == field)
         self.countdown.set_value(settings.countdown)
@@ -516,6 +528,7 @@ class Window(QWidget):
             self.empty.setText(f"Nenhum perfil ainda\n{how} para gravar o primeiro macro")
             return
         self.name_edit.set_name(profile.name)
+        self.edit_button.setEnabled(bool(profile.events))
         if profile.events:
             count = f"{len(profile.events):,}".replace(",", ".")
             self.summary.setText(f"{format_time(duration(profile))} de macro, "
@@ -613,6 +626,18 @@ class Window(QWidget):
         self.tabs.button(0).setChecked(True)
         self.set_expanded(True)
         self._edit_name()
+
+    def _open_editor(self) -> None:
+        self.controller.cancel_capture()
+        self.tab_bar.hide()
+        self.pages.setCurrentWidget(self.editor)
+        self.editor.open_profile(self.controller.current)
+
+    def _editor_closed(self) -> None:
+        by_keyboard = self.editor.back_button.hasFocus()
+        self.tab_bar.show()
+        self.pages.setCurrentIndex(0)
+        (self.edit_button if by_keyboard else self).setFocus()
 
     def _edit_name(self) -> None:
         self.name_edit.setFocus()
@@ -742,4 +767,5 @@ class Window(QWidget):
         self.close()
 
     def closeEvent(self, event) -> None:
+        self.editor.commit()
         event.setAccepted(self.controller.close())

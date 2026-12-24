@@ -1,5 +1,6 @@
 """Reprodução de macros com agendamento por tempo absoluto."""
 
+import gc
 import time
 from dataclasses import replace
 from threading import TIMEOUT_MAX, Event as Signal, Lock, Thread, current_thread
@@ -72,6 +73,9 @@ class Player:
         self._changed.clear()
         try:
             prioritize(True)
+            # Uma coleta completa percorre todos os eventos de todos os perfis e para as
+            # threads por dezenas de ms. Congelado, o que já existe fica fora dela.
+            gc.freeze()
             if events:
                 if self._ready is not None:
                     deadline = time.perf_counter() + 2
@@ -85,6 +89,7 @@ class Player:
         except Exception as exc:
             error = exc
         finally:
+            gc.unfreeze()
             prioritize(False)
             if self._on_finish is not None:
                 self._on_finish(error)
@@ -114,9 +119,8 @@ class Player:
 
         def send(event):
             if relative and event.kind in ("button", "scroll"):
-                self._output.send(event, relative=True)
-            else:
-                self._output.send(event)
+                return self._output.send(event, relative=True)
+            return self._output.send(event)
 
         try:
             index = 0
@@ -157,9 +161,9 @@ class Player:
                 if control is not None:
                     if event.pressed:
                         held[control] = event
-                    send(event)
+                    changed = send(event)
                     if changes:
-                        self._changed[control] = time.perf_counter()
+                        self._changed[control] = time.perf_counter() if changed is None else changed
                     if not event.pressed:
                         held.pop(control, None)
                 else:
@@ -173,8 +177,8 @@ class Player:
                 try:
                     if event.kind == "button":
                         event = replace(event, x=position[0], y=position[1])
-                    send(replace(event, pressed=False))
-                    self._changed[control] = time.perf_counter()
+                    changed = send(replace(event, pressed=False))
+                    self._changed[control] = time.perf_counter() if changed is None else changed
                 except Exception as exc:
                     if error is None:
                         error = exc

@@ -1,3 +1,4 @@
+import gc
 import time
 from dataclasses import replace
 from threading import Event as Signal, Thread, current_thread
@@ -514,6 +515,23 @@ def test_small_delays_do_not_accumulate(monkeypatch):
 
 
 @pytest.mark.parametrize("speed", [1, 10])
+def test_click_send_cost_does_not_extend_transitions(monkeypatch, speed):
+    class ClickClock(FakeTime):
+        def send(self, event, relative=False):
+            changed = self.now
+            super().send(event, relative)
+            return changed
+
+    events = [Event(index * 0.04, "button", button="left", pressed=index % 2 == 0)
+              for index in range(400)]
+    sent = ClickClock(monkeypatch, cost=0.02).play(events, Playback(speed=speed))
+    assert [event for _, event in sent] == events
+    assert_minimum_between_changes(sent)
+    interval = max(0.04 / speed, FRAME)
+    assert [at for at, _ in sent] == pytest.approx([i * interval for i in range(len(events))])
+
+
+@pytest.mark.parametrize("speed", [1, 10])
 @pytest.mark.parametrize("kind", ["key", "button"])
 def test_same_control_changes_at_most_once_per_frame_even_across_cycles(monkeypatch, speed, kind):
     names = {"key": "w"} if kind == "key" else {"button": "left"}
@@ -603,3 +621,16 @@ def test_priority_is_raised_only_while_playing(monkeypatch, failure):
     player.play([KEY], Playback())
     player.wait(1)
     assert finished == [[True, False]]
+
+
+def test_existing_objects_stay_out_of_garbage_collection_while_playing():
+    frozen = []
+
+    class Output:
+        def send(self, event):
+            frozen.append(gc.get_freeze_count())
+
+    player = Player(Output())
+    player.play([Event(0, "move")], Playback())
+    player.wait(5)
+    assert frozen[0] > 0 and gc.get_freeze_count() == 0

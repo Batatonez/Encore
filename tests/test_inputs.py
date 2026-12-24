@@ -428,13 +428,15 @@ def test_windows_mouse_click_sequence(monkeypatch, needs_correction):
     monkeypatch.setattr(inputs, "_windows_cursor_position", cursor)
     monkeypatch.setattr(inputs, "_send_mouse", api.send)
     monkeypatch.setattr(inputs, "sleep", api.sleep)
+    monkeypatch.setattr(inputs, "perf_counter", api.perf_counter)
+    api.perf_counter.side_effect = [10.015, 10.020]
     monkeypatch.setattr(inputs.keyboard, "Controller", Mock())
     monkeypatch.setattr(inputs.mouse, "Controller", Mock())
     monkeypatch.setattr(inputs.mouse, "Button", Enum("Button", {"left": (4, 2, 0)}))
 
     output = inputs.Output()
-    output.send(Event(0, "button", x=0, y=-1, button="left", pressed=True))
-    output.send(Event(0, "button", x=0, y=-1, button="left"))
+    assert output.send(Event(0, "button", x=0, y=-1, button="left", pressed=True)) == 10.015
+    assert output.send(Event(0, "button", x=0, y=-1, button="left")) == 10.020
 
     nudge = ((0x2001, 1, 0, 0), (0x2001, -1, 0, 0))
     assert api.mock_calls == [
@@ -445,11 +447,13 @@ def test_windows_mouse_click_sequence(monkeypatch, needs_correction):
         call.sleep(0.015),
         call.send(*nudge),
         call.send((2, 0, 0, 0)),
+        call.perf_counter(),
         call.sleep(0.005),
         call.send(*nudge),
         call.SetThreadDpiAwarenessContext(-1),
         call.SetThreadDpiAwarenessContext(-3),
         call.send((4, 0, 0, 0)),
+        call.perf_counter(),
         call.sleep(0.005),
         call.send(*nudge),
         call.SetThreadDpiAwarenessContext(-1),
