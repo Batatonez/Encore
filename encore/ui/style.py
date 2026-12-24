@@ -70,12 +70,12 @@ def icon(name: str, color: str = SECONDARY) -> QIcon:
 
 
 def logo(size: int = 24) -> QPixmap:
-    """O ritornelo da partitura: "repita daqui"."""
+    """Os três traços escalonados do Encore, na cor TEXT."""
     return _draw(
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
-        f'<circle cx="5" cy="9" r="2" fill="{TEXT}"/><circle cx="5" cy="15" r="2" fill="{TEXT}"/>'
-        f'<rect x="10" y="4" width="1.5" height="16" fill="{TEXT}"/>'
-        f'<rect x="14.5" y="4" width="4.5" height="16" fill="{TEXT}"/></svg>', size)
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" '
+        f'fill="none" stroke="{TEXT}" stroke-width="3">'
+        '<path d="M3.5 5V11.5h2V19 M10.5 5V11.5h2V19 M17.5 5V11.5h2V19"/>'
+        '</svg>', size)
 
 
 def font(size: int = 13, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
