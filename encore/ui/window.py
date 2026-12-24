@@ -1,27 +1,18 @@
 """A barra do Encore e o painel que abre embaixo dela."""
 
-<<<<<<< HEAD
 from dataclasses import replace
-from pathlib import Path
-
-from PySide6.QtCore import QEasingCurve, QRect, QSize, QStandardPaths, Qt, QTimer, QVariantAnimation
-=======
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QEasingCurve, QRect, QStandardPaths, Qt, QTimer, QVariantAnimation
->>>>>>> task/029
+from PySide6.QtCore import QEvent, QEasingCurve, QRect, QSize, QStandardPaths, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QListWidget, QListWidgetItem,
     QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
-<<<<<<< HEAD
-from encore.model import MAX_STEP_COUNT, Profile, Step
-=======
 from encore import __version__
->>>>>>> task/029
+from encore.model import MAX_STEP_COUNT, Profile, Step
 from encore.ui import style
 from encore.ui.controller import Controller, State, duration, format_hotkey
 from encore.ui.editor import Editor
