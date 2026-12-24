@@ -1,6 +1,7 @@
 """Captura e reprodução de entradas com pynput."""
 
 import sys
+from contextlib import suppress
 from ctypes import c_short
 from threading import Event as Signal, Lock, Thread, current_thread
 from time import perf_counter, sleep
@@ -250,7 +251,11 @@ class _RawInput:
         """Espera a fila acabar. Devolve False se a thread não terminou a tempo."""
         _raw32.PostThreadMessageW(self._thread.native_id, 0x0012, 0, 0)  # WM_QUIT
         self._thread.join(2)
-        return not self._thread.is_alive()
+        return not self.alive
+
+    @property
+    def alive(self):
+        return self._thread.is_alive()
 
     def register(self):
         """Cada dispositivo tem um destino só no processo: registrar aqui tira de onde estava."""
@@ -468,6 +473,7 @@ class InputHub:
         self._listeners = ()
         self._keys = None
         self._raw = None
+        self._ending = None  # captura do mouse que não acabou no prazo
         self._reset_motion()
 
     def _reset_motion(self):
@@ -497,9 +503,14 @@ class InputHub:
             item.wait()
 
     def start_motion(self) -> str:
-        """Passa a ouvir também o mouse, para gravar. Devolve o problema, se houver."""
+        """Passa a ouvir também o mouse, para gravar. Devolve o problema, se houver.
+
+        Falha com OSError se a captura da gravação anterior ainda não acabou.
+        """
         if not _WINDOWS or self._raw is not None:
             return ""
+        if self._ending is not None and self._ending.alive:
+            raise OSError("O Windows ainda está encerrando a gravação anterior. Tente de novo em instantes")
         self._reset_motion()
         prioritize(True)
         self._raw = _RawMouse(self._on_raw, self._on_raw_key, self._on_hook)
@@ -508,12 +519,16 @@ class InputHub:
         return "O Windows não liberou o mouse para o Encore. A gravação pode sair sem cliques ou sem giro"
 
     def stop_motion(self) -> str:
-        """Devolve o problema que houve na captura do mouse, se houver."""
+        """Devolve o problema que houve na captura do mouse, se houver.
+
+        Falha com OSError se o teclado não voltou: sem ele não há atalhos nem parada de emergência.
+        """
         if self._raw is None:
             return ""
         returned = self._keys is None or self._keys.register()  # antes, para nenhuma tecla ficar sem dono
         # A thread ainda usa self._raw enquanto esvazia a fila.
         finished = self._raw.stop()
+        self._ending = None if finished else self._raw
         self._raw = None
         prioritize(False)
         if not returned and not self._keys.register():
@@ -522,13 +537,15 @@ class InputHub:
             try:
                 self.start()
             except OSError:
-                return "O Windows não devolveu o teclado ao Encore. Os atalhos pararam: feche e abra o app"
+                raise OSError("O Windows não devolveu o teclado ao Encore. "
+                              "Os atalhos pararam: feche e abra o app") from None
         if self._hook_failed or self._clicks < 0 or not finished:
             return "O Windows deixou de entregar parte do mouse nesta gravação. Confira o macro ou grave de novo"
         return ""
 
     def stop(self):
-        self.stop_motion()
+        with suppress(OSError):  # o teclado vai parar de qualquer jeito
+            self.stop_motion()
         keys, self._keys = self._keys, None
         if keys is not None:
             keys.stop()

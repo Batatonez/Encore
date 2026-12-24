@@ -242,7 +242,8 @@ class Controller(QObject):
         if combo == self.settings.stop_hotkey:
             self._stops_pressed += 1
             self.player.stop()  # só sinaliza; não espera a interface
-        if self.recorder.active and combo in (self.settings.stop_hotkey, self.settings.record_hotkey):
+        if (self.recorder.active and self.recorder.cut is None  # vale a primeira parada
+                and combo in (self.settings.stop_hotkey, self.settings.record_hotkey)):
             self.recorder.cut = time.perf_counter() - late, combo
         self._hotkey_pressed.emit(combo)
 
@@ -417,13 +418,18 @@ class Controller(QObject):
         self.changed.emit()
 
     def _begin_recording(self) -> None:
+        try:
+            problem = self.hub.start_motion()
+        except OSError as error:
+            self._cancel_countdown()
+            self.notice.emit(str(error), True)
+            return
         self._recording_undo = None
         # Cada coleta completa percorreria tudo que já foi gravado e atrasaria o hook.
         gc.disable()
         # O resto pode ser do jogo: um atalho engolido sumiria do macro.
         self.hub.set_hotkeys([combo for combo in [self.settings.record_hotkey] if combo],
                              emergency=self.settings.stop_hotkey)
-        problem = self.hub.start_motion()
         self._recording_since = time.monotonic()
         self.recorder.start()
         self.state = State.RECORDING
@@ -447,7 +453,10 @@ class Controller(QObject):
                 self.notice.emit(message, False)
 
     def _finish_recording(self, drop_last_click: bool) -> None:
-        problem = self.hub.stop_motion()
+        try:
+            problem = self.hub.stop_motion()
+        except OSError as error:
+            problem, self._hub_ok = str(error), False
         self._register_hotkeys()
         gc.enable()
         events = self.recorder.stop(drop_last_click=drop_last_click)[:MAX_EVENTS]

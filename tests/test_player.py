@@ -937,3 +937,48 @@ def test_unreleased_button_goes_up_where_the_last_drag_ended(monkeypatch):
     held = Event(0, "button", x=5, button="right", pressed=True)
     sent = FakeTime(monkeypatch).play([held, *drag])
     assert (sent[-1][1].button, sent[-1][1].x) == ("right", 300)
+
+
+@pytest.mark.parametrize("between", [
+    Event(0.985, "move", x=5), Event(0.985, "scroll", dy=1), Event(0.985, "key", key="a", pressed=True),
+    Event(0.985, "button", button="left", pressed=True, locked=False)])
+def test_nothing_that_waits_holds_the_walk(monkeypatch, between):
+    events = [Event(0, "key", key="w", pressed=True), Event(0.97, "key", key="a", pressed=True),
+              Event(0.98, "key", key="a"), between, Event(0.99, "key", key="w"),
+              Event(1.2, "key", key="a"), Event(1.2, "button", button="left", locked=False)]
+    sent = FakeTime(monkeypatch).play(events)
+    at = next(at for at, event in sent if event.key == "w" and not event.pressed)
+    assert at == pytest.approx(0.99)
+    assert_minimum_between_changes(sent)
+
+
+def test_key_repeat_left_over_does_not_press_again(monkeypatch):
+    events = [Event(0, "key", key="w", pressed=True), Event(0.5, "key", key="a", pressed=True),
+              Event(0.51, "key", key="a"), Event(0.512, "move", x=5),
+              Event(0.513, "key", key="w", pressed=True), Event(0.52, "key", key="w")]
+    sent = FakeTime(monkeypatch).play(events)
+    assert [event.pressed for _, event in sent if event.key == "w"] == [True, False]
+
+
+def test_modifier_and_button_wait_for_what_was_done_with_them(monkeypatch):
+    events = [Event(0, "relative", dx=1), Event(0.01, "key", key="shift_l", pressed=True),
+              Event(0.02, "key", key="1", pressed=True), Event(0.03, "key", key="1"),
+              Event(0.04, "key", key="2", pressed=True), Event(0.05, "key", key="shift_l"),
+              Event(0.06, "key", key="2")]
+    names = [(event.key, event.pressed) for _, event in FakeTime(monkeypatch).play(events)]
+    assert names.index(("2", True)) < names.index(("shift_l", False))
+
+
+def test_time_limit_releases_everything_at_once(monkeypatch):
+    nudges = []
+
+    class Nudging(FakeTime):
+        def nudge(self, event):
+            nudges.append(self.now - 100)
+
+    events = [Event(0, "key", key="w", pressed=True), Event(0.99, "key", key="a", pressed=True),
+              Event(0.998, "button", button="left", pressed=True, locked=False), Event(3, "wait")]
+    sent = Nudging(monkeypatch).play(events, Playback(mode="time", seconds=1))
+    ups = [at for at, event in sent if not event.pressed]
+    assert len(ups) == 3 and ups == pytest.approx([1] * 3)
+    assert all(at >= 1 for at in nudges)

@@ -697,14 +697,30 @@ def test_hotkey_carries_how_late_it_arrived(monkeypatch):
     assert pressed == [("f8", 0.3), ("f9", 0.3)]
 
 
-@pytest.mark.parametrize("retry, restart, warned", [(True, None, False), (False, True, False), (False, False, True)])
-def test_keyboard_that_does_not_come_back_is_restarted_or_reported(recording_hub, monkeypatch, retry, restart, warned):
+@pytest.mark.parametrize("retry, restart", [(True, None), (False, True), (False, False)])
+def test_keyboard_that_does_not_come_back_is_restarted_or_reported(recording_hub, monkeypatch, retry, restart):
     listener = recording_hub[0]
     keys, fresh = Mock(), Mock()
     keys.register.side_effect = [False, retry]
     fresh.start.return_value = restart
     monkeypatch.setattr(inputs, "_RawInput", Mock(return_value=fresh))
     listener._keys = keys
-    assert ("atalhos pararam" in listener.stop_motion()) is warned
+    if retry or restart:
+        assert listener.stop_motion() == ""
+    else:
+        with pytest.raises(OSError, match="atalhos pararam"):
+            listener.stop_motion()
     assert listener._keys is (keys if retry else fresh if restart else None)
     assert keys.stop.called is not retry
+
+
+def test_no_new_recording_while_the_old_capture_is_alive(recording_hub):
+    listener = recording_hub[0]
+    old = listener._raw
+    old.stop.return_value = False
+    listener.stop_motion()
+    with pytest.raises(OSError, match="Tente de novo"):
+        listener.start_motion()
+    assert listener._raw is None
+    old.alive = False
+    assert listener.start_motion() == ""

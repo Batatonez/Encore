@@ -7,7 +7,7 @@ from dataclasses import replace
 from threading import TIMEOUT_MAX, Event as Signal, Lock, Thread, current_thread
 
 from .inputs import boost_thread, prioritize
-from .model import Event, Playback, Profile
+from .model import Event, MODIFIER_KEYS, Playback, Profile
 from .recorder import MOVE_SECONDS, append_motion
 
 # Pouco mais que um quadro a 30 FPS. Uma tecla que muda duas vezes no mesmo quadro o jogo
@@ -64,6 +64,21 @@ def _prepare(events: tuple[Event, ...], speed: float) -> list[Event]:
     return result
 
 
+def _pairs(events: list[Event]) -> dict[int, int | None]:
+    """De cada aperto, o índice da soltura dele. A repetição automática da tecla não entra."""
+    pairs: dict[int, int | None] = {}
+    held: dict[tuple[str, str], int] = {}
+    for index, event in enumerate(events):
+        if event.kind in ("key", "button"):
+            control = event.kind, event.key or event.button
+            if not event.pressed and control in held:
+                pairs[held.pop(control)] = index
+            elif event.pressed and control not in held:
+                held[control] = index
+                pairs[index] = None
+    return pairs
+
+
 class Player:
     def __init__(self, output, on_progress=None, on_finish=None, ready=None):
         self._output = output
@@ -77,7 +92,7 @@ class Player:
         self._stop_pending = lambda: False
         self.position = (0, 1)  # passo da sequência e repetição dele
         self._changed: dict[tuple[str, str], float] = {}  # quando cada tecla ou botão mudou
-        self._prepared: dict[tuple[int, float], list[Event]] = {}
+        self._prepared: dict[tuple[int, float], tuple[list[Event], dict[int, int | None]]] = {}
 
     @property
     def active(self) -> bool:
@@ -185,9 +200,11 @@ class Player:
         source = id(events), speed
         if source not in self._prepared:
             began = time.perf_counter()
-            self._prepared[source] = _prepare(events, speed)
+            prepared = _prepare(events, speed)
+            self._prepared[source] = prepared, _pairs(prepared)
             started += time.perf_counter() - began
-        events = self._prepared[source]
+        events, pairs = self._prepared[source]
+        paired = set(pairs.values())
         begun = schedule = started
         # Com algo apertado, o relógio é o de quando a primeira tecla de fato desceu: o giro e
         # as solturas acontecem no mesmo ponto do caminho que na gravação.
@@ -199,7 +216,7 @@ class Player:
         position = (0, 0)
         turned_at = None
         nudge = None  # clique que ainda precisa do movimento de 1 px, e quando
-        releases: dict[tuple[str, str], tuple[float, Event]] = {}  # solturas marcadas e a hora de cada uma
+        releases: dict[tuple[str, str], tuple[float, int]] = {}  # a hora e o índice das solturas marcadas
         error = None
 
         def locked(event):
@@ -231,6 +248,11 @@ class Player:
             finish_click(min(due, deadline))
             return not self._wait_until(min(due, deadline)) and time.perf_counter() < deadline
 
+        def schedule_release(control, end):
+            # Segurar mais ou menos que o gravado faz o personagem parar em outro lugar.
+            hold = max((events[end].t - held[control].t) / speed, _FRAME_SECONDS)
+            releases[control] = self._changed[control] + hold, end
+
         def change(control, event):
             nonlocal acted, acted_at, clock, position
             if event.kind == "button":
@@ -254,12 +276,12 @@ class Player:
             """Solta o que vence até essa hora; False se a reprodução acabou antes."""
             while releases:
                 control = min(releases, key=lambda control: releases[control][0])
-                due, event = releases[control]
+                due, end = releases[control]
                 if due > until:
                     break
                 if not ready(due):
                     return False
-                change(control, event)
+                change(control, events[end])
                 del releases[control]
             return True
 
@@ -273,25 +295,25 @@ class Player:
             return True
 
         try:
-            index = 0
-            while index < len(events):
+            ahead = 0
+            while ahead < len(events):
+                index = ahead
                 event = events[index]
-                index += 1
-                control, pressing = None, False
+                ahead += 1
+                control, pressing = None, index in pairs
                 if event.kind in ("key", "button"):
                     control = (event.kind, event.key if event.kind == "key" else event.button)
-                    pressing = event.pressed and (control in releases or control not in held)
-                    if not event.pressed and control in held:
-                        # Segurar mais ou menos que o gravado faz o personagem parar em outro lugar.
-                        # Cada soltura vence sozinha: uma atrasada não segura as outras nem o giro.
-                        if control not in releases:
-                            hold = max((event.t - held[control].t) / speed, _FRAME_SECONDS)
-                            releases[control] = self._changed[control] + hold, event
+                    if index in paired:
+                        if control in held and control not in releases:
+                            schedule_release(control, index)
                         continue
+                    if event.pressed and not pressing and control not in held:
+                        continue  # repetição automática de uma tecla que já soltou
                 # Cliques, teclas e o cursor livre esperam as solturas gravadas antes deles.
-                waits = pressing or event.kind in ("move", "scroll") or event.kind == "relative" and any(
-                    kind == "button" and not locked(up) for (kind, _), (_, up) in releases.items())
-                if waits and not release(float("inf")):
+                waits = pressing or event.kind in ("move", "scroll")
+                before = [due for (kind, _), (due, end) in releases.items() if end < index and (
+                    waits or event.kind == "relative" and kind == "button" and not locked(events[end]))]
+                if before and not release(max(before)):
                     break
                 due = target = clock + event.t / speed
                 if pressing:
@@ -310,18 +332,22 @@ class Player:
                 if event.kind == "wait":
                     continue
                 # Muito atrás, só os pontos no meio de um trecho reto se perdem. Giro nunca é juntado.
-                while (event.kind == "move" and index < len(events) and events[index].kind == "move"
-                       and clock + events[index].t / speed <= now - _BEHIND_SECONDS
-                       and (event.x - position[0]) * (events[index].x - event.x) >= 0
-                       and (event.y - position[1]) * (events[index].y - event.y) >= 0):
-                    event = events[index]
-                    index += 1
+                while (event.kind == "move" and ahead < len(events) and events[ahead].kind == "move"
+                       and clock + events[ahead].t / speed <= now - _BEHIND_SECONDS
+                       and (event.x - position[0]) * (events[ahead].x - event.x) >= 0
+                       and (event.y - position[1]) * (events[ahead].y - event.y) >= 0):
+                    event = events[ahead]
+                    ahead += 1
                 if event.kind in ("move", "relative"):
                     turned_at = event.t if event.kind == "relative" else None
                 if event.kind in ("move", "scroll"):
                     position = (event.x, event.y)
                 if pressing:
                     change(control, event)
+                    # A tecla solta na hora mesmo com a fila esperando. O botão e o modificador
+                    # valem para o que foi gravado antes da soltura deles, então seguem a fila.
+                    if pairs[index] is not None and event.kind == "key" and event.key not in MODIFIER_KEYS:
+                        schedule_release(control, pairs[index])
                     continue
                 send(event)
                 if event.kind == "relative":
@@ -334,13 +360,12 @@ class Player:
             error = exc
         finally:
             for control, event in reversed(held.items()):
-                if error is None and control in self._changed:
-                    self._wait_until(self._changed[control] + _FRAME_SECONDS)  # não espera se parou
+                if error is None and control in self._changed:  # não espera se parou ou se o tempo acabou
+                    self._wait_until(min(self._changed[control] + _FRAME_SECONDS, deadline))
                 event = replace(event, pressed=False)
                 if event.kind == "button":
                     event = replace(event, x=position[0], y=position[1])
-                # O movimento de 1 px e o que leva o cursor ao lugar podem falhar; a soltura, não.
-                attempt(finish_click)
+                # O movimento que leva o cursor ao lugar pode falhar; a soltura, não.
                 if attempt(send, event) or event.kind == "button" and attempt(
                         self._output.send, event, relative=True):
                     self._changed[control] = time.perf_counter()

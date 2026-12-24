@@ -470,3 +470,24 @@ def test_capture_problem_is_shown_even_when_nothing_was_recorded():
     app._target.events = []
     Controller._finish_recording(app, False)
     assert app.notice.emit.call_args.args == ("Os atalhos pararam", True)
+
+
+def test_first_of_two_stops_is_the_one_that_counts(monkeypatch):
+    from encore.ui import controller
+    now = [100.0]
+    recorder = Recorder(clock=lambda: now[0])
+    recorder.start()
+    recorder.feed(Event(0, "key", key="vk:87", pressed=True))
+    monkeypatch.setattr(controller.time, "perf_counter", lambda: now[0])
+    app = Mock(recorder=recorder, _stops_pressed=0)
+    app.settings.stop_hotkey, app.settings.record_hotkey = "f9", "f8"
+    for now[0], late, combo in ((101.3, 0.3, "f8"), (101.4, 0.1, "f9")):
+        controller.Controller._hub_hotkey(app, combo, late)
+    assert recorder.stop()[-1] == Event(pytest.approx(1.0), "wait")
+
+
+def test_click_before_the_first_movement_still_says_it_was_free():
+    recorder = Recorder(clock=lambda: 0)
+    recorder.start()
+    recorder.feed(Event(0, "button", button="left", pressed=True, locked=False))
+    assert recorder.stop()[0].locked is False

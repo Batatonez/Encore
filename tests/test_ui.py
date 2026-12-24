@@ -69,9 +69,11 @@ class FakeRecorder:
         self.events = []
         self.fed = []
         self.dropped = None
+        self.cut = None
 
     def start(self):
         self.active = True
+        self.cut = None
 
     def feed(self, event_sem_tempo):
         self.fed.append((event_sem_tempo, threading.current_thread()))
@@ -1138,3 +1140,30 @@ def test_undo_recording_expires_when_another_recording_starts(control):
     control.toggle_record()
     control.select(control.profiles[0].id)
     assert not control.can_undo_recording
+
+
+def test_lost_keyboard_blocks_playing_and_recording(control, monkeypatch):
+    def lost():
+        raise OSError("Os atalhos pararam")
+
+    monkeypatch.setattr(control.hub, "stop_motion", lost)
+    control.recorder.events = macro = [Event(0, "key", key="vk:87", pressed=True)]
+    control._target = control.current
+    control._begin_recording()
+    control.toggle_record()
+    assert control.current.events == macro and "atalhos pararam" in control.notices[-1][0]
+    for action in (control.toggle_play, control.toggle_record):
+        control.notices.clear()
+        action()
+        assert control.state is State.IDLE and control.notices[-1][1]
+
+
+def test_recording_does_not_start_while_the_last_one_is_ending(control, monkeypatch):
+    def busy():
+        raise OSError("ainda está encerrando")
+
+    monkeypatch.setattr(control.hub, "start_motion", busy)
+    control._target = control.current
+    control._begin_recording()
+    assert control.state is State.IDLE and not control.recorder.active and gc.isenabled()
+    assert "encerrando" in control.notices[-1][0]

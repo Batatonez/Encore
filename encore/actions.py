@@ -13,8 +13,10 @@ SHORTEST_SECONDS = 0.05  # um aperto mais curto que isto o jogo pode nem ver
 _DRAG_PIXELS = 8  # menos que isso é a mão tremendo no clique
 
 
-def _modes(gap: float) -> tuple[bool, bool]:
-    """Num clique sem `locked`, o player supõe o cursor preso logo após um giro: a 1x e a 10x."""
+def _modes(event: Event, gap: float) -> tuple[bool, bool]:
+    """Se o player trata o cursor como preso neste clique, a 1x e a 10x. `gap` é o tempo desde o giro."""
+    if event.locked is not None:
+        return event.locked, event.locked
     return gap < 0.05, gap / 10 < 0.05
 
 
@@ -206,11 +208,9 @@ class Timeline:
 
     def _ends_locked(self, action: Action) -> bool:
         """Como o player trata, no fim, a soltura do botão que o macro deixou apertado."""
-        locked = self.events[action.first].locked
-        if locked is None:
-            last = next((e for e in reversed(self.events) if e.kind in ("move", "relative")), None)
-            locked = last is not None and last.kind == "relative" and _modes(action.start - last.t)[0]
-        return locked
+        last = next((e for e in reversed(self.events) if e.kind in ("move", "relative")), None)
+        turned = last.t if last is not None and last.kind == "relative" else float("-inf")
+        return _modes(self.events[action.first], action.start - turned)[0]
 
     def _edited(self, removed: set[int], waits: dict[int, float]) -> "Timeline":
         events, owner = self.events, self._owner
@@ -238,7 +238,9 @@ class Timeline:
     def _rebuilt(self, events: list[Event], owner: list[int], times: list[float | None],
                  end: float, followed: int = -1) -> tuple["Timeline", int]:
         """Monta o macro com os tempos novos (None tira o evento). O clique não muda de lugar."""
-        # Cliques antigos não dizem se o cursor estava preso: anota como cada um era tocado.
+        # Só macro antigo tem clique que não diz se o cursor estava preso. Nele, o que outra edição
+        # já escreveu também é suposição e se reavalia: anota como cada clique era tocado.
+        guessed = any(e.locked is None for e in events if e.kind in ("button", "scroll"))
         old: dict[int, tuple[tuple[bool, bool], int]] = {}
         turned, placed = float("-inf"), -1  # placed: o último evento que diz onde está o cursor
         for index, event in enumerate(events):
@@ -247,8 +249,8 @@ class Timeline:
             elif event.kind in ("move", "button", "scroll"):
                 if event.kind == "move":
                     turned = float("-inf")
-                elif event.locked is None:
-                    old[index] = _modes(event.t - turned), placed
+                else:
+                    old[index] = _modes(event, event.t - turned), placed
                 placed = index
 
         result: list[Event] = []
@@ -266,11 +268,11 @@ class Timeline:
             elif event.kind in ("move", "button", "scroll"):
                 if event.kind == "move":
                     turned = float("-inf")
-                elif event.locked is None:
+                else:
                     modes, before = old[index]
-                    if before != placed or not all(before < turn < index for turn in turns):
+                    if guessed and (before != placed or not all(before < turn < index for turn in turns)):
                         modes = False, False  # o cursor já não está onde estava: vai ao lugar gravado
-                    if _modes(t - turned) != modes:
+                    if _modes(event, t - turned) != modes:
                         event = replace(event, locked=modes[0])
                 placed, turns = index, []
             if index == followed:

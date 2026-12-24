@@ -374,6 +374,15 @@ def test_another_turn_before_the_click_does_not_drag_it_away():
     assert (press.t, press.x, press.locked) == (1.02, 130, False)
 
 
+def test_guess_from_an_edit_is_made_again_by_the_next_one():
+    timeline = Timeline([move(0, 120), turn(1, 10), *click(1.02, x=130), turn(3, 300)])
+    first, _ = timeline.moved(row(timeline, "turn"), 0.9)
+    assert [e.locked for e in first.events if e.kind == "button"][0] is True
+    reopened = Timeline(first.events)
+    after, _ = reopened.moved(row(reopened, "turn", 1), 1.01)
+    assert [e.locked for e in after.events if e.kind == "button"][0] is False
+
+
 def test_wait_changed_after_deleting_the_turn_leaves_nothing_behind():
     timeline = Timeline([move(0, 120), turn(1), *click(1.02, x=900)])
     after = timeline.without([row(timeline, "turn")])
@@ -462,11 +471,12 @@ def test_random_drags_change_one_action_and_break_nothing():
                      if owner != line and e.kind != "wait"]
             assert not set(still) - {replace(e, locked=None) for e in after.events}
             known = clicks(after.events)
-            for click, ((position, turns, modes, locked), *_) in clicks(timeline.events).items():
+            old = any(e.locked is None for e in timeline.events if e.kind in ("button", "scroll"))
+            for click, ((position, turns, modes, _), *_) in clicks(timeline.events).items():
                 (new_position, new_turns, new_modes, _), *twin = known[click]
                 if twin:
                     continue  # a soltura escrita pela edição repete o x do último clique
-                if locked is not None or position == new_position and new_turns <= turns:
+                if not old or position == new_position and new_turns <= turns:
                     assert new_modes[0] == modes[0]
                     # Preso só a 10x não cabe em um sim ou não: se a edição muda isso, vale o 1x.
                     assert new_modes[1] == modes[1] or modes == [False, True]

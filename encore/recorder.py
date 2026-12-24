@@ -115,7 +115,8 @@ class Recorder:
                     self._pin((event.x, event.y), now)
                 event = Event(now, "relative", dx=event.dx, dy=event.dy)
             else:
-                event = replace(event, t=now, locked=None)
+                # Nunca fica sem dizer: é o que separa este macro dos antigos na hora de editar.
+                event = replace(event, t=now, locked=None if event.locked is None else False)
                 if event_sem_tempo.locked is False:
                     self._held = False
                 if self._anchor is not None and event.kind != "key":
