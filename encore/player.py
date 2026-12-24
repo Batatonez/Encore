@@ -1,5 +1,6 @@
 """Reprodução de macros com agendamento por tempo absoluto."""
 
+import gc
 import time
 from dataclasses import replace
 from threading import TIMEOUT_MAX, Event as Signal, Lock, Thread, current_thread
@@ -72,6 +73,9 @@ class Player:
         self._changed.clear()
         try:
             prioritize(True)
+            # Uma coleta completa percorre todos os eventos de todos os perfis e para as
+            # threads por dezenas de ms. Congelado, o que já existe fica fora dela.
+            gc.freeze()
             if events:
                 if self._ready is not None:
                     deadline = time.perf_counter() + 2
@@ -85,6 +89,7 @@ class Player:
         except Exception as exc:
             error = exc
         finally:
+            gc.unfreeze()
             prioritize(False)
             if self._on_finish is not None:
                 self._on_finish(error)

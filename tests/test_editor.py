@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 from PySide6.QtCore import QItemSelectionModel, Qt
 from PySide6.QtTest import QTest
@@ -145,10 +147,13 @@ def test_time_being_typed_is_not_lost(editor, window, control, leave):  # noqa: 
         control.select(other.id)
         assert window.pages.currentIndex() == 0 and other.events == CLICK
     elif leave == "play":
-        control.toggle_play()
+        control.hub.press("f9")
+        settle()
+        played = control.player.playing
         control.player.finish()
         settle()
         assert window.pages.currentWidget() is editor and editor.undo_button.isEnabled()
+        assert played[2].t == pytest.approx(1.1)
     elif leave == "close":
         window.close()
     else:
@@ -158,6 +163,52 @@ def test_time_being_typed_is_not_lost(editor, window, control, leave):  # noqa: 
     QTest.qWait(450)
     assert edited.id in control.store.saved
     assert control._unsaved == {}
+
+
+@pytest.mark.parametrize("area", [_trash_rect, lambda rect: rect])
+def test_click_that_confirms_a_vanishing_wait_does_nothing_else(editor, control, area):  # noqa: F811
+    retype(editor, 1, "0,1")
+    click_on(editor, 2, area)
+    assert [round(e.t, 6) for e in control.current.events] == [0, 0.1, 0.2, 0.3, 2.3, 2.4]
+    assert editor.list.selected_rows() == []
+    QTest.keyClick(editor.list, Qt.Key.Key_Delete)
+    assert len(control.current.events) == 6
+    settle()
+    click_on(editor, 1, _trash_rect)  # o próximo clique já vale
+    assert texts(editor)[0].startswith("Tecla W") and len(control.current.events) == 4
+
+
+def test_trash_works_at_once_when_the_rows_stay(editor, control):  # noqa: F811
+    retype(editor, 1, "1")
+    click_on(editor, 2, _trash_rect)
+    assert [round(e.t, 6) for e in control.current.events] == [0, 0.1, 3.2, 3.3]
+
+
+def test_enter_on_a_vanishing_wait_leaves_nothing_selected(editor, control):  # noqa: F811
+    QTest.keyClick(retype(editor, 1, "0,1"), Qt.Key.Key_Return)
+    settle()
+    QTest.keyClick(editor.list, Qt.Key.Key_Delete)
+    assert len(control.current.events) == 6
+
+
+def test_double_click_on_the_trash_deletes_one(editor, control):  # noqa: F811
+    rect = _trash_rect(editor.list.visualRect(editor.model.index(0)))
+    QTest.mouseClick(editor.list.viewport(), LEFT, pos=rect.center())
+    QTest.mouseDClick(editor.list.viewport(), LEFT, pos=rect.center())
+    assert control.current.events == MACRO[2:] and open_field(editor) is None
+
+
+def test_edit_above_the_format_limit_is_refused(editor, control, monkeypatch):  # noqa: F811
+    events = [Event(0, "relative", dx=1), *(replace(e, t=e.t + 3) for e in CLICK)]
+    control.current.events = events
+    editor.close_profile()
+    editor.open_profile(control.current)
+    monkeypatch.setattr("encore.ui.editor.MAX_EVENTS", 3)
+    QTest.keyClick(retype(editor, 1, "0,1"), Qt.Key.Key_Return)
+    settle()
+    assert control.current.events is events and not editor.undo_button.isEnabled()
+    text, error = control.notices[-1]
+    assert "tamanho máximo" in text and error
 
 
 def test_recording_over_the_macro_closes_the_editor(editor, window, control):  # noqa: F811

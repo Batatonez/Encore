@@ -9,6 +9,7 @@ from .model import Event
 PAUSE_SECONDS = 0.5
 _DRAG_PIXELS = 8  # menos que isso é a mão tremendo no clique
 _LOCKED_SECONDS = 0.05  # até aqui após um giro, o player clica sem reposicionar o cursor
+_NEAR_SECONDS = 0.51  # o mesmo a 10x, a maior velocidade, com folga para a conta com frações
 
 
 @dataclass(slots=True)
@@ -139,9 +140,10 @@ class Timeline:
         result: list[Event] = []
         shift = last = 0.0
         turned = kept_turned = None  # hora do último giro, antes e depois da edição
+        nearest = 0.0  # quanto o giro estava antes do clique; sem giro, qualquer distância é nova
 
         def copy(start: int, stop: int, limit: float = float("inf")) -> None:
-            nonlocal last, turned, kept_turned
+            nonlocal last, turned, kept_turned, nearest
             for index in range(start, stop):
                 event = events[index]
                 kind, t = event.kind, event.t
@@ -151,7 +153,8 @@ class Timeline:
                 elif kind == "move":
                     turned = None
                 elif kind == "button" or kind == "scroll":
-                    locked = turned is not None and t - turned < _LOCKED_SECONDS
+                    nearest = float("inf") if turned is None else t - turned
+                    locked = nearest < _LOCKED_SECONDS
                 if owner[index] in removed or t > limit:
                     continue
                 if shift or t < last:
@@ -165,8 +168,9 @@ class Timeline:
                 elif kind == "move":
                     kept_turned = None
                 elif (kept_turned is not None and not locked and (kind == "button" or kind == "scroll")
-                      and t - kept_turned < _LOCKED_SECONDS):
-                    # Sem o que havia entre o giro e o clique, o player não levaria o cursor ao lugar.
+                      and t - kept_turned < min(_NEAR_SECONDS, nearest - 1e-6)):
+                    # A edição aproximou o giro do clique, e em alguma velocidade o player
+                    # deixaria de levar o cursor ao lugar.
                     result.append(Event(t, "move", event.x, event.y))
                     kept_turned = None
                 result.append(event)

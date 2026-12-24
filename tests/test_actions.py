@@ -174,6 +174,28 @@ def test_click_after_a_turn_still_goes_to_its_place(between, row_kind):
     assert ("move", 50, False) in sent and ("button", 50, False) in sent
 
 
+@pytest.mark.parametrize("seconds", [0.1, 0.3, 0.49, 0.5])
+def test_shorter_wait_after_a_turn_is_safe_at_any_speed(seconds):
+    timeline = Timeline([turn(0), *click(3, x=50)])
+    after = timeline.with_wait(1, seconds)
+    sent = []
+
+    class Output:
+        def send(self, event, relative=False):
+            sent.append((event.kind, relative))
+
+    player = Player(Output())
+    player.play(after.events, Playback(speed=10))
+    player.wait(5)
+    assert sent == [("relative", False), ("move", False), ("button", False), ("button", False)]
+
+
+def test_untouched_clicks_near_a_turn_get_nothing_extra():
+    timeline = Timeline([turn(0), *click(0.3), *tap(3), turn(3.3), *click(3.6)])
+    after = timeline.with_wait(row(timeline, "wait"), 1.3)
+    assert [e.kind for e in after.events] == [e.kind for e in timeline.events]
+
+
 def test_click_locked_during_a_turn_is_left_alone():
     timeline = Timeline([*tap(0), turn(1.0), *click(1.01), turn(1.12)])
     after = timeline.without([0])

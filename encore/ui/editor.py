@@ -2,7 +2,9 @@
 
 import os
 
-from PySide6.QtCore import QAbstractListModel, QEvent, QModelIndex, QRect, QSize, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractListModel, QEvent, QModelIndex, QRect, QSize, Qt, QTimer, Signal,
+)
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QDoubleSpinBox, QHBoxLayout, QListView, QPushButton, QStyle,
@@ -12,7 +14,7 @@ from PySide6.QtWidgets import (
 from encore.actions import PAUSE_SECONDS, Action, Timeline
 from encore.model import Event, Profile
 from encore.ui import style
-from encore.ui.controller import Controller, format_hotkey
+from encore.ui.controller import MAX_EVENTS, Controller, format_hotkey
 from encore.ui.widgets import format_time, label, line, tip
 
 ROW_HEIGHT = 40
@@ -240,7 +242,8 @@ class ActionList(QListView):
 
     def __init__(self):
         super().__init__()
-        self._trash_pressed = -1
+        self._pressed: int | None = None  # linha da lixeira apertada; -1 é um clique ignorado
+        self.shifted = False  # as linhas mudaram de lugar durante o clique que está chegando
         self.setItemDelegate(ActionDelegate(self))
         self.setUniformItemSizes(True)  # sem isto, o Qt mede linha por linha
         self.setMouseTracking(True)
@@ -269,7 +272,7 @@ class ActionList(QListView):
 
     def mouseMoveEvent(self, event) -> None:
         self._set_hot(self._on_trash(event.position().toPoint()))
-        if self._trash_pressed < 0:
+        if self._pressed is None:
             super().mouseMoveEvent(event)
 
     def viewportEvent(self, event) -> bool:
@@ -278,11 +281,15 @@ class ActionList(QListView):
         return super().viewportEvent(event)
 
     def mousePressEvent(self, event) -> None:
+        # Clicar fora do campo confirma o tempo antes de este clique chegar.
+        if self.shifted:
+            self._pressed = -1
+            return
         position = event.position().toPoint()
         index = self.indexAt(position)
         if event.button() == Qt.MouseButton.LeftButton and index.isValid():
             if self._on_trash(position).isValid():
-                self._trash_pressed = index.row()
+                self._pressed = index.row()
                 return
             if (index.data(_WAIT) and _field_rect(self.visualRect(index)).contains(position)
                     and event.modifiers() == Qt.KeyboardModifier.NoModifier):
@@ -292,22 +299,26 @@ class ActionList(QListView):
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
-        pressed, self._trash_pressed = self._trash_pressed, -1
-        if pressed < 0:
+        pressed, self._pressed = self._pressed, None
+        if pressed is None:
             super().mouseReleaseEvent(event)
-        elif self._on_trash(event.position().toPoint()).row() == pressed:
+        elif pressed >= 0 and self._on_trash(event.position().toPoint()).row() == pressed:
             rows = self.selected_rows()
             self.erased.emit(rows if pressed in rows else [pressed])
 
+    def mouseDoubleClickEvent(self, event) -> None:
+        if not self._on_trash(event.position().toPoint()).isValid():
+            super().mouseDoubleClickEvent(event)
+
     def keyPressEvent(self, event) -> None:
+        if self.state() == QAbstractItemView.State.EditingState:
+            return  # sobra do campo de tempo, como o Enter que confirma
         if event.key() == Qt.Key.Key_Delete:
             rows = self.selected_rows()
             if rows:
                 self.erased.emit(rows)
         elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            # O Enter que confirma o campo também chega aqui.
-            if (self.state() != QAbstractItemView.State.EditingState
-                    and self.currentIndex().data(_WAIT)):
+            if self.currentIndex().data(_WAIT):
                 self.edit(self.currentIndex())
         else:
             super().keyPressEvent(event)
@@ -347,6 +358,7 @@ class Editor(QWidget):
         self.list.setModel(self.model)
         self.list.erased.connect(self._erase)
         self.list.itemDelegate().retimed.connect(self._retime)
+        controller.about_to_play.connect(self.commit)
         self.list.selectionModel().selectionChanged.connect(lambda: self._show_caption())
 
         header = QHBoxLayout()
@@ -408,11 +420,24 @@ class Editor(QWidget):
         self._change(self._timeline.without(rows), min(rows))
 
     def _retime(self, row: int, seconds: float) -> None:
+        def layout():
+            return self.model.rowCount(), self.list.verticalScrollBar().value()
+
+        before = layout()
         self._change(self._timeline.with_wait(row, seconds), row)
+        if layout() != before:
+            self.list.clearSelection()  # a espera sumiu: Delete não pode cair na vizinha
+            self.list.shifted = True
+            QTimer.singleShot(0, lambda: setattr(self.list, "shifted", False))
 
     def _change(self, timeline: Timeline, row: int) -> None:
         if self._profile.events is not self._events:
             return  # uma gravação trocou o macro
+        if len(timeline.events) > MAX_EVENTS:  # o perfil não abriria mais
+            self.controller.notice.emit(
+                "A mudança não foi feita: o macro passaria do tamanho máximo. "
+                "Apague outra ação antes", True)
+            return
         self._undo.append((self._events, row))
         while len(self._undo) > 1 and sum(len(events) for events, _ in self._undo) > _UNDO_EVENTS:
             del self._undo[0]

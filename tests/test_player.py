@@ -1,3 +1,4 @@
+import gc
 import time
 from dataclasses import replace
 from threading import Event as Signal, Thread, current_thread
@@ -603,3 +604,16 @@ def test_priority_is_raised_only_while_playing(monkeypatch, failure):
     player.play([KEY], Playback())
     player.wait(1)
     assert finished == [[True, False]]
+
+
+def test_existing_objects_stay_out_of_garbage_collection_while_playing():
+    frozen = []
+
+    class Output:
+        def send(self, event):
+            frozen.append(gc.get_freeze_count())
+
+    player = Player(Output())
+    player.play([Event(0, "move")], Playback())
+    player.wait(5)
+    assert frozen[0] > 0 and gc.get_freeze_count() == 0

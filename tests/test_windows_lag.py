@@ -1,5 +1,6 @@
 """Measure real Windows Player lateness with the input hooks enabled."""
 
+import gc
 import os
 import subprocess
 import sys
@@ -66,7 +67,16 @@ def test_real_windows_player_lateness_with_input_hub(mouse_window):
             pass
         return not player.active
 
+    pauses = []
+
+    def on_gc(phase, info):
+        if phase == "start":
+            pauses.append(-time.perf_counter())
+        elif pauses:
+            pauses[-1] += time.perf_counter()
+
     try:
+        gc.callbacks.append(on_gc)
         hub.start()
         ui_thread.start()
         player.play(events, Playback())
@@ -76,8 +86,11 @@ def test_real_windows_player_lateness_with_input_hub(mouse_window):
             event for event in events if event.kind != "move"]
         assert records[-1][1] == events[-1]
         last_ms = (records[-1][0] - cycle_started[0] - events[-1].t) * 1000
-        assert last_ms <= 50, f"last event was {last_ms:.3f} ms late (limit 50 ms)"
+        assert last_ms <= 50, (
+            f"last event was {last_ms:.3f} ms late (limit 50 ms), "
+            f"longest GC pause {max(pauses, default=0) * 1000:.3f} ms")
     finally:
+        gc.callbacks.remove(on_gc)
         player.stop()
         _eventually(finished)
         player.wait(1)

@@ -1,3 +1,4 @@
+import gc
 import os
 import re
 import threading
@@ -444,6 +445,14 @@ def test_listener_error_is_shown_and_blocks_recording(app):
     control.start()
     control.toggle_record()
     assert control.state is State.IDLE and "negado" in notices[0] and len(notices) == 2
+
+
+def test_garbage_collection_pauses_only_while_recording(control):
+    record(control)
+    assert not gc.isenabled()
+    control.hub.press("f10")
+    settle()
+    assert gc.isenabled()
 
 
 def test_recording_stops_at_the_format_limit(control, monkeypatch):
