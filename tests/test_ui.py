@@ -12,6 +12,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QWidget
 
 from encore.model import Event, Playback, Profile, Settings, Step
+from encore.player import Player
+from encore.store import Store, forget_profile
 from encore.ui import style
 from encore.ui.app import prepare
 from encore.ui.controller import Controller, State, format_hotkey
@@ -27,6 +29,7 @@ class FakeStore:
         self.profiles = profiles
         self.settings = Settings()
         self.broken = []
+        self.settings_invalid = False
         self.saved = []
         self.deleted = []
         self.fail = False
@@ -45,7 +48,9 @@ class FakeStore:
             raise OSError("disco cheio")
         self.saved.append(p.id)
 
-    def delete_profile(self, id):
+    def delete_profile(self, id, profiles):
+        for profile in profiles:
+            forget_profile(profile, id)
         self.deleted.append(id)
 
     def import_profile(self, path):
@@ -457,14 +462,21 @@ def test_garbage_collection_pauses_only_while_recording(control):
     assert gc.isenabled()
 
 
-def test_recording_stops_at_the_format_limit(control, monkeypatch):
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_recording_stops_at_the_format_limit(control, monkeypatch, save_fails):
     monkeypatch.setattr("encore.ui.controller.MAX_EVENTS", 2)
     record(control)
     control.recorder.events = CLICK + CLICK
+    control.store.fail = save_fails
     for event in CLICK:
         run_in_thread(control.hub.on_event, event)
     settle()
     assert control.state is State.IDLE and len(control.current.events) == 2
+    message, error = control.notices[-1]
+    assert "tamanho máximo" in message
+    assert ("O macro foi salvo" in message) is not save_fails
+    assert error is save_fails
+    control.store.fail = False
 
 
 @pytest.fixture
@@ -584,18 +596,29 @@ def test_emergency_while_saving_does_not_let_the_macro_start(control):
     assert control.state is State.PLAYING
 
 
-def test_emergency_during_play_call_still_stops(control):
+def test_emergency_during_play_call_sends_no_action(app):
+    sent = []
+    output = type("Output", (), {"send": sent.append})()
+    control = Controller(FakeStore([profile(1, "Login")]), FakeRecorder(), FakeHub,
+                         lambda progress, finish: Player(output, progress, finish))
+    control.start()
     play = control.player.play
 
-    def play_and_forget_the_stop(*args):
+    def emergency_then_play(*args):
         control.hub.press("f10")
         play(*args)
+        control.player.wait(1)
 
-    control.player.play = play_and_forget_the_stop
+    control.player.play = emergency_then_play
     control.toggle_play()
-    assert control.player.calls == ["stop", "play", "stop"]
+    assert sent == []
     settle()
     assert control.state is State.IDLE
+    control.player.play = play
+    control.toggle_play()
+    control.player.wait(1)
+    assert sent
+    control.shutdown()
 
 
 @pytest.mark.parametrize("action", ["toggle_record", "delete_profile"])
@@ -847,13 +870,14 @@ def test_start_profile_uses_all_play_entry_points(window, control, shortcut):
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_start_profile_skips_empty_or_missing_reference(control, missing):
+def test_start_profile_blocks_empty_or_missing_reference(control, missing):
     intro = control.profiles[1]
     control.current.start_profile_id = "9" * 32 if missing else intro.id
     intro.events.clear()
     control.toggle_play()
-    assert control.player.start_profile is None
-    assert control.cycle == 1
+    assert control.player.calls == []
+    assert control.state is State.IDLE
+    assert "Ao iniciar" in control.notices[-1][0] and "Nada" in control.notices[-1][0]
 
 
 @pytest.fixture
@@ -979,3 +1003,50 @@ def test_recording_with_a_sequence_selected_creates_a_profile(control, sequence)
     assert (control.current.name, control.current.steps) == ("Macro 1", None)
     assert len(sequence.steps) == 2 and not sequence.events
     assert "Macro 1" in control.notices[-1][0]
+
+
+def test_invalid_emergency_hotkey_loads_default_and_warns(app, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"stop_hotkey": "ctrl+tecla_inexistente"}', encoding="utf-8")
+    control = Controller(Store(tmp_path), FakeRecorder(), FakeHub, FakePlayer)
+    notices = []
+    control.notice.connect(lambda text, error: notices.append((text, error)))
+    control.start()
+    assert control.hub.emergency == Settings().stop_hotkey
+    assert notices and "voltaram ao padrão" in notices[-1][0] and notices[-1][1]
+    assert path.with_suffix(".json.bak").exists()
+    control.shutdown()
+
+
+def test_undo_recording_button_restores_previous_macro(window, control):
+    control.confirm = lambda *_: True
+    window.set_expanded(True)
+    original = control.current.events
+    assert window.undo_recording_button.isHidden()
+    record(control)
+    control.recorder.events = CLICK
+    control.toggle_record()
+    assert control.current.events == CLICK
+    assert not window.undo_recording_button.isHidden()
+    control.store.fail = True
+    window.undo_recording_button.click()
+    assert control.current.events == CLICK
+    assert not window.undo_recording_button.isHidden()
+    control.store.fail = False
+    window.undo_recording_button.click()
+    assert control.current.events is original
+    assert control.store.saved[-1] == control.current.id
+    assert window.undo_recording_button.isHidden()
+
+
+def test_undo_recording_expires_when_another_recording_starts(control):
+    record(control)
+    control.recorder.events = CLICK
+    control.toggle_record()
+    assert control.can_undo_recording
+    control.select(control.profiles[1].id)
+    record(control)
+    control.recorder.events = []
+    control.toggle_record()
+    control.select(control.profiles[0].id)
+    assert not control.can_undo_recording

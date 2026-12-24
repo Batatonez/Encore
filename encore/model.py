@@ -107,7 +107,13 @@ def _hotkey(value: Any, label: str) -> str:
         return value
     parts = value.split("+")
     mods = [part for part in parts[:-1] if part in ("ctrl", "alt", "shift")]
-    if (not parts[-1] or len(parts) != len(mods) + 1 or
+    key = parts[-1]
+    vk = key[3:] if key.startswith("vk:") else ""
+    valid_key = (key in _KEY_NAMES - MODIFIER_KEYS.keys()
+                 or (len(key) == 1 and key.isprintable() and ord(key) <= 255 and key == key.lower())
+                 or (re.fullmatch(r"[1-9][0-9]{0,2}|57357", vk)
+                     and (int(vk) <= 254 or vk == "57357")))
+    if (not valid_key or len(parts) != len(mods) + 1 or
             mods != [m for m in ("ctrl", "alt", "shift") if m in mods] or
             len(set(mods)) != len(mods) or any(not p for p in parts)):
         _fail(f"{label} inválido")

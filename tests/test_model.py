@@ -120,3 +120,15 @@ def test_relative_event_accepts_large_turns_and_rejects_overflow():
         data["events"] = [dict(to_dict(event), dx=value)]
         with pytest.raises(ValueError):
             profile_from_dict(data)
+
+
+@pytest.mark.parametrize("field", ["record_hotkey", "play_hotkey", "stop_hotkey"])
+@pytest.mark.parametrize("key", ["ctrl+tecla_inexistente", "ctrl+shift", "vk:255", "vk:001"])
+def test_impossible_hotkeys_are_rejected(field, key):
+    with pytest.raises(ValueError, match="Atalho inválido"):
+        settings_from_dict({field: key})
+
+
+@pytest.mark.parametrize("key", ["ctrl+f10", "alt+a", "shift+vk:107", "vk:57357", "ç"])
+def test_captured_hotkey_formats_remain_valid(key):
+    assert settings_from_dict({"stop_hotkey": key}).stop_hotkey == key

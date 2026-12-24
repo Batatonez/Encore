@@ -23,6 +23,7 @@ class Player:
         self._lock = Lock()
         self._thread: Thread | None = None
         self._cancel = Signal()
+        self._stop_pending = lambda: False
         self.position = (0, 1)  # passo da sequência e repetição dele
         self._changed: dict[tuple[str, str], float] = {}  # quando cada tecla ou botão mudou
 
@@ -41,6 +42,9 @@ class Player:
                 thread = self._thread
                 if thread is None or not thread.is_alive():
                     self._cancel.clear()
+                    # Uma emergência já recebida pelo controller sobrevive ao reset.
+                    if self._stop_pending():
+                        self._cancel.set()
                     self.position = (0, 1)
                     intro = tuple(start_profile.events) if start_profile else ()
                     intro_speed = start_profile.playback.speed if start_profile else 1.0
