@@ -1,6 +1,7 @@
 """Gravação thread-safe de eventos de entrada."""
 
 import time
+from bisect import bisect_left
 from dataclasses import replace
 from threading import Lock
 
@@ -9,13 +10,39 @@ from .model import Event, MODIFIER_KEYS
 
 # Um jogo lento ainda recoloca o cursor preso dentro deste tempo.
 _FOLLOW_SECONDS = 0.25
+_PENDING_SECONDS = 1.0  # quanto se espera um jogo travado mostrar que prende o cursor
 _FRAME_SECONDS = 0.1
 _ONSET_SECONDS = 0.01
-_GROUP_SECONDS = 0.004
+_TURN_SECONDS = 0.004  # o giro perde precisão se cada pedaço ficar grande
+MOVE_SECONDS = 0.008
+_CLICK_SECONDS = 1.0  # entre o clique em parar e a interface tratar
+
+
+def append_motion(events: list[Event], event: Event, seconds: float) -> None:
+    """Acrescenta um movimento, juntando ao anterior o que ficou perto demais do ponto de antes.
+
+    O pedaço junto sai no instante do último, com a soma exata, e uma volta nunca se junta à ida.
+    """
+    if len(events) > 1:
+        kept, last = events[-2:]
+        if last.kind == kept.kind == event.kind and event.t - kept.t < seconds:
+            if event.kind == "move":
+                before = last.x - kept.x, last.y - kept.y
+                after = event.x - last.x, event.y - last.y
+            else:
+                before, after = (last.dx, last.dy), (event.dx, event.dy)
+            if before[0] * after[0] >= 0 and before[1] * after[1] >= 0:
+                events[-1] = Event(event.t, event.kind, x=event.x, y=event.y,
+                                   dx=last.dx + event.dx, dy=last.dy + event.dy)
+                return
+    events.append(event)
 
 
 class Recorder:
     def __init__(self, clock=time.perf_counter):
+        # Quem ouve o atalho de parada anota aqui o instante e a combinação: o que vier
+        # depois já não faz parte da gravação, mesmo que a interface demore a parar.
+        self.cut: tuple[float, str] | None = None
         self._clock = clock
         self._lock = Lock()
         self._active = False
@@ -35,6 +62,9 @@ class Recorder:
         self._held = False  # preso pelo ClipCursor
         self._moved_at = 0.0
         self._turning = False  # o último movimento já fechado foi giro
+        self._moved_free_at = -1.0  # último movimento absoluto já fechado
+        self._dragging: set[str] = set()  # botões apertados nos eventos já fechados
+        self._now = 0.0
 
     @property
     def active(self) -> bool:
@@ -44,16 +74,22 @@ class Recorder:
     def start(self) -> None:
         with self._lock:
             self._started = self._clock()
+            self.cut = None
             self._events.clear()
             self._pressed.clear()
             self._reset_motion()
             self._active = True
 
     def feed(self, event_sem_tempo: Event) -> int:
+        """O `t` recebido é há quanto tempo a entrada aconteceu, quando ela chega atrasada."""
         with self._lock:
             if not self._active:
                 return 0
             event = event_sem_tempo
+            now = self._clock() - self._started - event.t
+            if now < 0 or self.cut is not None and now + self._started > self.cut[0]:
+                return 0
+            now = self._now = max(now, self._now)
             cursor = None
             if event.kind in ("key", "button"):
                 control = (event.kind, event.key if event.kind == "key" else event.button)
@@ -63,7 +99,6 @@ class Recorder:
                     self._pressed.remove(control)
                 else:
                     return 0
-            now = self._clock() - self._started
             if event.kind == "move":
                 # dx e dy dizem quanto este movimento tirou o cursor de onde ele estava.
                 cursor = (event.x - event.dx, event.y - event.dy)
@@ -107,9 +142,9 @@ class Recorder:
         if jumped and any(event.kind == "relative" for event, _ in self._tail) and any(
                 seen == cursor for _, seen in self._tail):
             self._pin(cursor, now)
-        elif self._tail and self._tail[0][0].t < now - 2 * _FOLLOW_SECONDS:
+        elif self._tail and self._tail[0][0].t < now - _PENDING_SECONDS:
             old = next((i for i, (event, _) in enumerate(self._tail)
-                        if event.t >= now - _FOLLOW_SECONDS), len(self._tail))
+                        if event.t >= now - _PENDING_SECONDS / 2), len(self._tail))
             self._settle(old, locked=False)
 
     def _pin(self, cursor: tuple[int, int], now: float) -> None:
@@ -159,38 +194,57 @@ class Recorder:
 
     def _settle(self, count: int, locked: bool) -> None:
         """Fecha o começo do trecho, ficando com um só dos dois registros do movimento."""
-        dropped = "move" if locked else "relative"
-        for event, _ in self._tail[:count]:
-            if event.kind == dropped:
-                continue
-            if event.kind in ("move", "relative"):
-                self._turning = event.kind == "relative"
-            elif self._turning and not locked and event.kind in ("button", "scroll"):
-                # Solto depois do giro: leva o cursor ao lugar gravado do clique.
-                self._events.append(Event(event.t, "move", x=event.x, y=event.y))
+        segment = self._tail[:count]
+        moved = [self._moved_free_at]
+        if not locked:
+            moved += [event.t for event, _ in self._tail if event.kind == "move"]
+        for event, _ in segment:
+            if event.kind == "move":
+                if locked:
+                    continue
                 self._turning = False
-            last = self._events[-1] if self._events else None
-            if (event.kind == "relative" and last is not None and last.kind == "relative"
-                    and event.t - last.t < _GROUP_SECONDS):
-                self._events[-1] = replace(last, dx=last.dx + event.dx, dy=last.dy + event.dy)
+                self._moved_free_at = event.t
+                if self._dragging:
+                    self._events.append(event)  # o caminho do arrasto importa
+                else:
+                    append_motion(self._events, event, MOVE_SECONDS)
+            elif event.kind == "relative":
+                if not locked:
+                    # Com o cursor solto, o movimento absoluto já conta tudo. Se não veio
+                    # nenhum por perto, este é o único registro.
+                    near = bisect_left(moved, event.t - _FRAME_SECONDS)
+                    if near < len(moved) and moved[near] <= event.t + _FRAME_SECONDS:
+                        continue
+                self._turning = True
+                append_motion(self._events, event, _TURN_SECONDS)
             else:
+                if event.kind in ("button", "scroll"):
+                    if self._raw:
+                        event = replace(event, locked=locked)
+                    if self._turning and not locked:
+                        # Solto depois do giro: leva o cursor ao lugar gravado do clique.
+                        self._events.append(Event(event.t, "move", x=event.x, y=event.y))
+                        self._turning = False
+                if event.kind == "button":
+                    (self._dragging.add if event.pressed else self._dragging.discard)(event.button)
                 self._events.append(event)
         del self._tail[:count]
 
     def stop(self, drop_last_click: bool = False) -> list[Event]:
         with self._lock:
+            end = self._clock()
+            combo = ""
+            if self.cut is not None:
+                end, combo = min(end, self.cut[0]), self.cut[1]
+            end = max(end - self._started, self._now)
             self._active = False
             self._close()
             events, self._events = self._events, []
             held, self._pressed = self._pressed, set()
-            stopped = self._clock() - self._started if events and not drop_last_click else 0
 
         if drop_last_click:
-            for index in range(len(events) - 1, -1, -1):
-                event = events[index]
-                if event.kind == "button" and event.button == "left" and event.pressed:
-                    events[index:] = [event for event in events[index + 1:] if event.kind == "key"]
-                    break
+            end = self._drop_stop_click(events, end)
+        modifiers = combo.split("+")[:-1]
 
         # Só o trecho final pode conter o modificador do atalho de parada.
         tail = []
@@ -201,13 +255,30 @@ class Recorder:
                     break
                 if not event.pressed:
                     held.discard(("key", event.key))
-                elif ("key", event.key) in held:
+                elif ("key", event.key) in held and MODIFIER_KEYS[event.key] in modifiers:
                     continue
             tail.append(event)
         else:
             index = -1
         events[index + 1:] = reversed(tail)
 
-        if events and not drop_last_click:
-            events.append(Event(stopped, "wait"))
+        if events:
+            events.append(Event(max(end, events[-1].t), "wait"))
         return events
+
+    @staticmethod
+    def _drop_stop_click(events: list[Event], end: float) -> float:
+        """Tira o clique no botão de parar e devolve o instante dele, onde a gravação acaba."""
+        last = None
+        for index in range(len(events) - 1, -1, -1):
+            event = events[index]
+            if event.kind == "scroll" or event.kind == "button" and event.button != "left":
+                break  # houve mais coisa depois do último clique: não foi ele que parou
+            if event.kind == "button":
+                last = last or event
+                if end - last.t > _CLICK_SECONDS:
+                    break
+                if event.pressed:
+                    events[index:] = [event for event in events[index + 1:] if event.kind == "key"]
+                    return event.t
+        return end

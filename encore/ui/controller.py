@@ -242,6 +242,8 @@ class Controller(QObject):
         if combo == self.settings.stop_hotkey:
             self._stops_pressed += 1
             self.player.stop()  # só sinaliza; não espera a interface
+        if self.recorder.active and combo in (self.settings.stop_hotkey, self.settings.record_hotkey):
+            self.recorder.cut = time.perf_counter(), combo
         self._hotkey_pressed.emit(combo)
 
     def _player_progress(self, cycle: int) -> None:
@@ -418,11 +420,16 @@ class Controller(QObject):
         self._recording_undo = None
         # Cada coleta completa percorreria tudo que já foi gravado e atrasaria o hook.
         gc.disable()
-        self.hub.start_motion()
+        # O resto pode ser do jogo: um atalho engolido sumiria do macro.
+        self.hub.set_hotkeys([combo for combo in [self.settings.record_hotkey] if combo],
+                             emergency=self.settings.stop_hotkey)
+        problem = self.hub.start_motion()
         self._recording_since = time.monotonic()
         self.recorder.start()
         self.state = State.RECORDING
         self.changed.emit()
+        if problem:
+            self.notice.emit(problem, True)
 
     def _on_limit(self) -> None:
         if self.state is State.RECORDING:
@@ -440,7 +447,8 @@ class Controller(QObject):
                 self.notice.emit(message, False)
 
     def _finish_recording(self, drop_last_click: bool) -> None:
-        self.hub.stop_motion()
+        problem = self.hub.stop_motion()
+        self._register_hotkeys()
         gc.enable()
         events = self.recorder.stop(drop_last_click=drop_last_click)[:MAX_EVENTS]
         target, self._target = self._target, None
@@ -459,6 +467,8 @@ class Controller(QObject):
                                  f"{sequence.name} não mudou", False)
             self._save_soon(target)
             self.save_pending()
+            if problem:
+                self.notice.emit(problem, True)
         else:
             kept = ". O macro anterior continua salvo" if target.events else ""
             self.notice.emit(f"Nada foi gravado{kept}", False)

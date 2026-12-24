@@ -148,6 +148,8 @@ def test_output_sends_raw_motion_after_each_button_transition(mouse_window):
         observed.clear()
         start = time.perf_counter()
         output.send(event)
+        if event.kind == "button":
+            output.nudge(event)
 
         def received():
             pump()
@@ -322,7 +324,7 @@ def test_player_5ms_schedule_has_low_median_lateness():
             sent.append((event.t, time.perf_counter()))
 
     player = Player(FakeOutput())
-    events = [Event(index * 0.005, "move", x=index, y=1) for index in range(100)]
+    events = [Event(index * 0.005, "relative", dx=1) for index in range(100)]
     started = time.perf_counter()
     player.play(events, Playback())
     player.wait(2)

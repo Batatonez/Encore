@@ -83,7 +83,7 @@ def test_real_windows_player_lateness_with_input_hub(mouse_window):
         ui_thread.start()
         player.play(events, Playback())
         assert _eventually(finished, timeout=4), "Player did not finish the 2 s macro within 4 s"
-        # Movimentos vencidos podem se juntar; cliques e o ponto final, não.
+        # Os movimentos saem em taxa menor; cliques e o ponto final, não.
         assert [event for _, _, event in records if event.kind != "move"] == [
             event for event in events if event.kind != "move"]
         assert records[-1][2] == events[-1]
@@ -144,9 +144,10 @@ def test_busy_cores_do_not_drop_or_shorten_key_presses(busy_cores, speed):
     class TimedOutput:
         def send(self, event):
             before = time.perf_counter()
-            output.send(event)
-            sent.append((before, time.perf_counter(), event))
+            changed = output.send(event)
+            sent.append((before, changed, event))
             priorities.add(priority())
+            return changed
 
     events = []
     for index in range(20):

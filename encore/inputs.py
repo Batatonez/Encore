@@ -13,7 +13,8 @@ from .model import Event, MODIFIER_KEYS
 
 _WINDOWS = sys.platform == "win32"
 if _WINDOWS:
-    from ctypes import POINTER, Structure, WinDLL, byref, c_int, c_void_p, sizeof, windll, wintypes
+    from ctypes import (POINTER, WINFUNCTYPE, Structure, WinDLL, byref, c_int, c_size_t, c_void_p,
+                        sizeof, windll, wintypes)
 
     from pynput._util.win32 import INPUT, INPUT_union, KEYBDINPUT, MOUSEINPUT, MapVirtualKey, SendInput
 
@@ -45,6 +46,17 @@ if _WINDOWS:
                     ("dx", wintypes.LONG), ("dy", wintypes.LONG),
                     ("extra_info", wintypes.ULONG)]
 
+    class _RawKey(Structure):
+        _fields_ = [("header", _RawHeader), ("scan", wintypes.USHORT), ("flags", wintypes.USHORT),
+                    ("reserved", wintypes.USHORT), ("vk", wintypes.USHORT),
+                    ("message", wintypes.UINT), ("extra_info", wintypes.ULONG)]
+
+    class _HookMouse(Structure):
+        _fields_ = [("pt", wintypes.POINT), ("mouseData", wintypes.DWORD), ("flags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", c_size_t)]
+
+    _HookProc = WINFUNCTYPE(wintypes.LPARAM, c_int, wintypes.WPARAM, POINTER(_HookMouse))
+
     # Instância própria: os argtypes de windll.user32 são compartilhados com o pynput.
     _raw32 = WinDLL("user32")
     _raw32.CreateWindowExW.argtypes = (
@@ -62,6 +74,11 @@ if _WINDOWS:
     _raw32.DispatchMessageW.argtypes = (POINTER(wintypes.MSG),)
     _raw32.DispatchMessageW.restype = wintypes.LPARAM
     _raw32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    _raw32.SetWindowsHookExW.argtypes = (c_int, _HookProc, wintypes.HINSTANCE, wintypes.DWORD)
+    _raw32.SetWindowsHookExW.restype = wintypes.HHOOK
+    _raw32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
+    _raw32.CallNextHookEx.argtypes = (wintypes.HHOOK, c_int, wintypes.WPARAM, POINTER(_HookMouse))
+    _raw32.CallNextHookEx.restype = wintypes.LPARAM
     _raw32.GetClipCursor.argtypes = (POINTER(wintypes.RECT),)
     _raw32.GetClipCursor.restype = wintypes.BOOL
     _raw32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
@@ -71,10 +88,21 @@ if _WINDOWS:
         _fields_ = [("version", wintypes.ULONG), ("control", wintypes.ULONG), ("state", wintypes.ULONG)]
 
     _kernel32 = WinDLL("kernel32")
+    _kernel32.GetTickCount.restype = wintypes.DWORD
+    _kernel32.GetCurrentThread.restype = wintypes.HANDLE
+    _kernel32.SetThreadPriority.argtypes = (wintypes.HANDLE, c_int)
     _kernel32.SetProcessInformation.argtypes = (wintypes.HANDLE, c_int, c_void_p, wintypes.DWORD)
     _kernel32.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    _winmm = WinDLL("winmm")
 
 _BUTTONS = {"left", "right", "middle", "x1", "x2"}
+
+# Mensagens do hook de mouse; os botões laterais dependem do mouseData.
+_WM_MOUSEMOVE, _WM_MOUSEWHEEL, _WM_MOUSEHWHEEL = 0x0200, 0x020A, 0x020E
+_WM_BUTTONS = {
+    0x0201: ("left", True), 0x0202: ("left", False), 0x0204: ("right", True), 0x0205: ("right", False),
+    0x0207: ("middle", True), 0x0208: ("middle", False), 0x020B: ("x", True), 0x020C: ("x", False),
+}
 
 _WIN_SPECIAL = {
     VK.MENU: "alt", VK.LMENU: "alt_l", VK.RMENU: "alt_gr",
@@ -99,17 +127,34 @@ _WIN_MODIFIER_VKS = {vk for name, vk in _WIN_VKS.items() if name in MODIFIER_KEY
 
 
 def prioritize(active):
-    """Enquanto grava ou repete, passa na frente dos programas comuns e sai do modo de economia.
-
-    Vale para o processo todo: a repetição também depende dos hooks e de quem estiver com o GIL.
-    """
+    """Enquanto grava ou repete, passa na frente dos programas comuns e sai do modo de economia."""
+    # Quem espera o GIL só o recebe depois deste prazo. Com o relógio do Windows no padrão,
+    # de 15,6 ms, os 5 ms do Python viram até 15.
+    sys.setswitchinterval(0.001 if active else 0.005)
     if not _WINDOWS:
         return
+    (_winmm.timeBeginPeriod if active else _winmm.timeEndPeriod)(1)
     process = -1  # o próprio processo
-    # ProcessPowerThrottling, EXECUTION_SPEED: desligado, ou a critério do Windows.
-    throttling = _PowerThrottling(1, int(active), 0)
-    _kernel32.SetProcessInformation(process, 4, byref(throttling), sizeof(throttling))
+    # ProcessPowerThrottling: EXECUTION_SPEED desligado e, no Windows 11, o relógio de 1 ms
+    # mantido mesmo com a janela coberta pelo jogo. O Windows 10 só aceita o primeiro.
+    for control in (5, 1):
+        throttling = _PowerThrottling(1, control if active else 0, 0)
+        if _kernel32.SetProcessInformation(process, 4, byref(throttling), sizeof(throttling)):
+            break
     _kernel32.SetPriorityClass(process, 0x8000 if active else 0x20)  # ABOVE_NORMAL ou NORMAL
+
+
+def boost_thread():
+    """A captura e a repetição quase só esperam, mas quando acordam têm hora marcada."""
+    if _WINDOWS:
+        _kernel32.SetThreadPriority(_kernel32.GetCurrentThread(), 2)  # HIGHEST
+
+
+def _lateness(tick):
+    """Há quantos segundos, no mínimo, o Windows carimbou a entrada com `tick`."""
+    late = (_kernel32.GetTickCount() - tick) & 0xFFFFFFFF
+    # O carimbo anda de 16 em 16 ms: abaixo disso não diz nada.
+    return max(0, late - 16) / 1000 if late < 0x80000000 else 0
 
 
 def _windows_key_is_down(vk):
@@ -127,13 +172,22 @@ def _windows_cursor_position():
         return point.x, point.y
 
 
+def _send_inputs(*inputs):
+    if SendInput(len(inputs), (INPUT * len(inputs))(*inputs), sizeof(INPUT)) != len(inputs):
+        raise OSError("o Windows recusou a entrada. Se o jogo estiver aberto como administrador, "
+                      "abra o Encore como administrador também")
+
+
 def _send_mouse(*packets):
-    entries = (INPUT * len(packets))(*(
+    _send_inputs(*(
         INPUT(type=INPUT.MOUSE, value=INPUT_union(
             mi=MOUSEINPUT(dwFlags=flags, dx=dx, dy=dy, mouseData=data)))
         for flags, dx, dy, data in packets
     ))
-    SendInput(len(entries), entries, sizeof(INPUT))
+
+
+def _send_key(key, pressed):
+    _send_inputs(INPUT(type=INPUT.KEYBOARD, value=INPUT_union(ki=KEYBDINPUT(**key._parameters(pressed)))))
 
 
 def _ensure_cursor_pixel(position):
@@ -173,12 +227,17 @@ def _stopped_by_border(target, cursor):
     return _windows_off_screen(target)
 
 
-class _RawMouse:
-    """Entrega o movimento físico (WM_INPUT) em uma thread com janela só de mensagens."""
+class _RawInput:
+    """Entrega entradas físicas (WM_INPUT) em uma thread com janela só de mensagens.
 
-    def __init__(self, on_packet):
-        self._on_packet = on_packet
+    O Windows não espera por ela, então não atrasa ninguém nem pode ser desligada por demora.
+    """
+
+    def __init__(self, usage, handlers):
+        self._usage = usage  # 2 é o mouse e 6 o teclado
+        self._handlers = handlers  # o que fazer com o pacote de cada um
         self._ready = Signal()
+        self._window = None
         self._registered = False
         self._thread = Thread(target=self._run, daemon=True)
 
@@ -191,14 +250,18 @@ class _RawMouse:
         _raw32.PostThreadMessageW(self._thread.native_id, 0x0012, 0, 0)  # WM_QUIT
         self._thread.join(2)
 
+    def register(self):
+        """Cada dispositivo tem um destino só no processo: registrar aqui tira de onde estava."""
+        # RIDEV_INPUTSINK recebe mesmo com o jogo em primeiro plano.
+        devices = (_RawDevice * len(self._handlers))(
+            *(_RawDevice(1, usage, 0x100, self._window) for usage in self._handlers))
+        return bool(_raw32.RegisterRawInputDevices(devices, len(devices), sizeof(_RawDevice)))
+
     def _run(self):
-        window = None
         try:
             _user32.SetThreadDpiAwarenessContext(-3)  # PER_MONITOR_AWARE
-            window = _raw32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, -3, None, None, None)
-            # RIDEV_INPUTSINK recebe mesmo com o jogo em primeiro plano.
-            self._registered = bool(window and _raw32.RegisterRawInputDevices(
-                byref(_RawDevice(1, 2, 0x100, window)), 1, sizeof(_RawDevice)))
+            boost_thread()
+            self._registered = self._open()
             self._ready.set()
             if self._registered:
                 message = wintypes.MSG()
@@ -207,18 +270,29 @@ class _RawMouse:
                 # O WM_QUIT passa na frente do que ainda estava na fila. Sem o registro,
                 # nada novo chega e a drenagem tem fim.
                 self._unregister()
-                while _raw32.PeekMessageW(byref(message), window, 0x00FF, 0x00FF, 1):
-                    self._handle(message)
+                self.drain()
         finally:
-            if self._registered:
-                self._unregister()
-            if window:
-                _raw32.DestroyWindow(window)
+            self._close()
             self._ready.set()
+
+    def _open(self):
+        self._window = _raw32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, -3, None, None, None)
+        return bool(self._window) and self.register()
+
+    def _close(self):
+        if self._registered:
+            self._unregister()
+        if self._window:
+            _raw32.DestroyWindow(self._window)
 
     def _unregister(self):
         self._registered = False
-        _raw32.RegisterRawInputDevices(byref(_RawDevice(1, 2, 1, None)), 1, sizeof(_RawDevice))
+        _raw32.RegisterRawInputDevices(byref(_RawDevice(1, self._usage, 1, None)), 1, sizeof(_RawDevice))
+
+    def drain(self):
+        message = wintypes.MSG()
+        while _raw32.PeekMessageW(byref(message), self._window, 0x00FF, 0x00FF, 1):
+            self._handle(message)
 
     def _handle(self, message):
         if message.message == 0x00FF:  # WM_INPUT
@@ -226,13 +300,57 @@ class _RawMouse:
             size = wintypes.UINT(sizeof(packet))
             read = _raw32.GetRawInputData(
                 message.lParam, 0x10000003, byref(packet), byref(size), sizeof(_RawHeader))
-            if read == sizeof(packet) and packet.header.type == 0:
-                self._on_packet(packet)
+            if read <= sizeof(packet):  # o erro é 0xFFFFFFFF
+                usage = 2
+                if packet.header.type == 1:
+                    usage, packet = 6, _RawKey.from_buffer(packet)
+                packet.late = _lateness(message.time)
+                self._handlers[usage](packet)
         _raw32.DispatchMessageW(byref(message))
+
+
+class _RawMouse(_RawInput):
+    """O movimento físico e, para gravar, também o hook de mouse e o teclado na mesma thread.
+
+    Só o hook informa onde o cursor estava. Uma thread só para tudo mantém a ordem real.
+    """
+
+    def __init__(self, on_packet, on_key=None, on_hook=None):
+        super().__init__(2, {2: on_packet} if on_key is None else {2: on_packet, 6: on_key})
+        self._on_hook = on_hook
+        self.hook = None
+
+    def _open(self):
+        if self._on_hook is not None:
+            self._proc = _HookProc(self._hooked)
+            self.hook_again()
+        return super()._open()
+
+    def _close(self):
+        super()._close()
+        if self.hook:
+            _raw32.UnhookWindowsHookEx(self.hook)
+
+    def hook_again(self):
+        """Instala o hook; se o Windows desligou o anterior por demora, põe outro no lugar."""
+        previous, self.hook = self.hook, _raw32.SetWindowsHookExW(14, self._proc, None, 0)
+        if previous:
+            _raw32.UnhookWindowsHookEx(previous)
+
+    def _hooked(self, code, message, data):
+        if code == 0:
+            self._on_hook(message, data.contents)
+        return _raw32.CallNextHookEx(None, code, message, data)
 
 
 # MOVE | MOVE_NOCOALESCE preserva os dois movimentos consecutivos.
 _MOUSE_NUDGE = ((0x2001, 1, 0, 0), (0x2001, -1, 0, 0))
+
+
+def _name_is_down(name, vk):
+    # No teclado numérico, o código físico pode ser o de navegação e o estado estar no do número.
+    named = _WIN_VKS.get(name) or int(name[3:]) & 0xFF
+    return _windows_key_is_down(vk) or _windows_key_is_down(named)
 
 
 def modifiers_released():
@@ -247,7 +365,7 @@ def _scroll_steps(remainder, delta):
     return steps, total - steps * 120
 
 
-# Com Num Lock desligado, o hook informa o VK de navegação.
+# Com Num Lock desligado, o Windows informa o VK de navegação.
 _NUMPAD_NAV = {
     VK.INSERT: VK.NUMPAD0, VK.END: VK.NUMPAD1, VK.DOWN: VK.NUMPAD2,
     VK.NEXT: VK.NUMPAD3, VK.LEFT: VK.NUMPAD4, VK.CLEAR: VK.NUMPAD5,
@@ -266,7 +384,7 @@ _WIN_EXTENDED_VKS = {
 
 
 def _windows_key(vk, scan, extended):
-    """Converte os campos do hook em (tecla gravada, tecla do atalho)."""
+    """Converte os campos da tecla física em (tecla gravada, tecla do atalho)."""
     if vk == VK.RETURN and extended:
         vk = _NUMPAD_ENTER
     elif not extended and 0x47 <= scan <= 0x53:
@@ -328,6 +446,11 @@ def _key_names(key):
 
 
 class InputHub:
+    """Ouve os atalhos sempre e o mouse só enquanto grava.
+
+    Em `on_event`, o `t` do evento é o atraso já percebido na entrega, quase sempre zero.
+    """
+
     def __init__(self, on_event, on_hotkey):
         self._on_event = on_event
         self._on_hotkey = on_hotkey
@@ -339,44 +462,65 @@ class InputHub:
         self._capture = None
         self._scroll_remainder = [0, 0]
         self._listeners = ()
+        self._keys = None
         self._raw = None
+        self._reset_motion()
+
+    def _reset_motion(self):
         self._last_move = None
         self._injected_move = False
+        self._clicks = 0  # cliques vistos pelo hook menos os que o mouse mandou
+        self._unhooked = 0  # pacotes do mouse desde a última chamada do hook
+        self._unhooked_since = 0.0
+        self._hook_failed = False
 
     def start(self):
-        if self._listeners:
+        if self._listeners or self._keys is not None:
             return
-        key_options = {"win32_event_filter": self._win_key_filter} if _WINDOWS else {}
-        mouse_options = {"win32_event_filter": self._win_mouse_filter} if _WINDOWS else {}
+        if _WINDOWS:
+            keys = _RawInput(6, {6: self._on_raw_key})
+            if not keys.start():
+                raise OSError("o Windows recusou a captura do teclado")
+            self._keys = keys
+            return
         listeners = (
-            keyboard.Listener(on_press=self._on_press, on_release=self._on_release, **key_options),
-            mouse.Listener(on_move=self._on_move, on_click=self._on_click,
-                           on_scroll=self._on_scroll, **mouse_options),
+            keyboard.Listener(on_press=self._on_press, on_release=self._on_release),
+            mouse.Listener(on_move=self._on_move, on_click=self._on_click, on_scroll=self._on_scroll),
         )
         self._listeners = listeners
         for item in listeners:
             item.start()
             item.wait()
 
-    def start_motion(self):
-        """Passa a informar também o movimento relativo, enquanto grava."""
+    def start_motion(self) -> str:
+        """Passa a ouvir também o mouse, para gravar. Devolve o problema, se houver."""
         if not _WINDOWS or self._raw is not None:
-            return
-        self._last_move = None
-        self._injected_move = False
+            return ""
+        self._reset_motion()
         prioritize(True)
-        raw = _RawMouse(self._on_raw)
-        if raw.start():
-            self._raw = raw
+        self._raw = _RawMouse(self._on_raw, self._on_raw_key, self._on_hook)
+        if self._raw.start() and self._raw.hook:
+            return ""
+        return "O Windows não liberou o mouse para o Encore. A gravação pode sair sem cliques ou sem giro"
 
-    def stop_motion(self):
+    def stop_motion(self) -> str:
+        """Devolve o problema que houve na captura do mouse, se houver."""
         raw, self._raw = self._raw, None
-        if raw is not None:
-            raw.stop()
+        if raw is None:
+            return ""
+        if self._keys is not None:
+            self._keys.register()  # antes, para nenhuma tecla ficar sem dono
+        raw.stop()
         prioritize(False)
+        if self._hook_failed or self._clicks < 0:
+            return "O Windows deixou de entregar parte do mouse nesta gravação. Confira o macro ou grave de novo"
+        return ""
 
     def stop(self):
         self.stop_motion()
+        keys, self._keys = self._keys, None
+        if keys is not None:
+            keys.stop()
         listeners, self._listeners = self._listeners, ()
         for listener in listeners:
             listener.stop()
@@ -402,17 +546,17 @@ class InputHub:
         with self._lock:
             self._capture = None
 
-    def _win_key_filter(self, message, data):
-        # O callback padrão do Windows descarta o scan code e o prefixo E0.
-        # False descarta apenas a conversão do pynput, sem bloquear a tecla.
-        if data.vkCode in (0, 255):
-            return False
-        if message in (0x100, 0x101, 0x104, 0x105) and not data.flags & 0x12:
-            name, token = _windows_key(data.vkCode, data.scanCode, bool(data.flags & 1))
-            self._handle_key(name, token, message in (0x100, 0x104), data.vkCode)
-        return False
+    def _on_raw_key(self, packet):
+        # Sem dispositivo é entrada injetada, quase sempre a do próprio Encore.
+        # 0 e 255 são os códigos falsos que acompanham algumas teclas.
+        if packet.header.device and packet.vk not in (0, 255):
+            name, token = _windows_key(packet.vk, packet.scan, bool(packet.flags & 2))
+            self._handle_key(name, token, not packet.flags & 1, packet.vk, packet.late)
 
     def _on_raw(self, packet):
+        self._watch_hook()
+        # Cada bit é uma transição de um dos cinco botões.
+        self._clicks -= (packet.buttons & 0x3FF).bit_count()
         # O Raw Input não passa pela velocidade nem pela aceleração do ponteiro.
         if packet.flags & 1 or not (packet.dx or packet.dy):
             return
@@ -421,40 +565,59 @@ class InputHub:
             return
         clip = _windows_clip()
         x, y = clip[:2] if clip else (0, 0)
-        self._on_event(Event(0, "relative", x=x, y=y, dx=packet.dx, dy=packet.dy, pressed=_tiny(clip)))
+        self._on_event(Event(packet.late, "relative", x=x, y=y, dx=packet.dx, dy=packet.dy,
+                             pressed=_tiny(clip)))
+
+    def _watch_hook(self):
+        """O Windows desliga em silêncio o hook que demora: o mouse segue chegando só por aqui."""
+        now = perf_counter()
+        self._unhooked += 1
+        if self._unhooked == 1:
+            self._unhooked_since = now
+        elif self._unhooked >= 10 and now - self._unhooked_since > 0.5:
+            self._hook_failed = True
+            self._unhooked = 0
+            self._raw.hook_again()
 
     def _track_move(self, data):
         self._injected_move = bool(data.flags & 0x03)
         if self._injected_move:
             return
         # O hook roda antes de o cursor andar: aqui ele ainda está na posição anterior.
-        previous = _user32.SetThreadDpiAwarenessContext(-3)
-        try:
-            target = (data.pt.x, data.pt.y)
-            cursor = _windows_cursor_position() or target
-            last = self._last_move
-            if last is not None and cursor != last and _stopped_by_border(last, cursor):
-                cursor = last
-        finally:
-            if previous:
-                _user32.SetThreadDpiAwarenessContext(previous)
+        target = (data.pt.x, data.pt.y)
+        cursor = _windows_cursor_position() or target
+        last = self._last_move
+        if last is not None and cursor != last and _stopped_by_border(last, cursor):
+            cursor = last
         self._last_move = target
-        self._on_event(Event(0, "move", x=target[0], y=target[1],
+        self._on_event(Event(_lateness(data.time), "move", x=target[0], y=target[1],
                              dx=target[0] - cursor[0], dy=target[1] - cursor[1]))
 
-    def _win_mouse_filter(self, message, data):
-        if message == 0x0200 and self._raw is not None:
+    def _on_hook(self, message, data):
+        self._unhooked = 0
+        if message == _WM_MOUSEMOVE:
             self._track_move(data)
-            return False
-        if message not in (0x020A, 0x020E):
-            return True
-        if not data.flags & 0x03:
-            axis = int(message == 0x020A)
+            return
+        button = _WM_BUTTONS.get(message)
+        if button is not None:
+            self._clicks += 1
+        # O hook passa na frente das teclas que já estavam na fila.
+        self._raw.drain()
+        if data.flags & 0x03:
+            return
+        x, y, late = data.pt.x, data.pt.y, _lateness(data.time)
+        if button is not None:
+            name, pressed = button
+            if name == "x":
+                name = f"x{data.mouseData >> 16}"
+            self._on_event(Event(late, "button", x=x, y=y, button=name, pressed=pressed))
+        elif message in (_WM_MOUSEWHEEL, _WM_MOUSEHWHEEL):
+            axis = int(message == _WM_MOUSEWHEEL)
             delta = c_short(data.mouseData >> 16).value
             steps, self._scroll_remainder[axis] = _scroll_steps(self._scroll_remainder[axis], delta)
             if steps:
-                self._on_scroll(data.pt.x, data.pt.y, steps if axis == 0 else 0, steps if axis == 1 else 0)
-        return False
+                self._on_event(Event(late, "scroll", x=x, y=y, dx=0 if axis else steps,
+                                     dy=steps if axis else 0))
 
     def _on_press(self, key, injected=False):
         if not injected:
@@ -464,7 +627,7 @@ class InputHub:
         if not injected:
             self._handle_key(*_key_names(key), False)
 
-    def _handle_key(self, name, token, pressed, vk=None):
+    def _handle_key(self, name, token, pressed, vk=None, late=0):
         if name is None:
             return
 
@@ -476,10 +639,9 @@ class InputHub:
                     self._hidden.remove(name)
                     return
             else:
-                vk = _WIN_VKS.get(name, vk)
                 already_down = name in self._down
-                # O hook vê o estado anterior ao evento atual.
-                if already_down and _WINDOWS and vk is not None and not _windows_key_is_down(vk):
+                # Se o Windows diz que estava solta, a soltura se perdeu e isto não é repetição.
+                if already_down and _WINDOWS and vk is not None and not _name_is_down(name, vk):
                     already_down = False
                     self._hidden.discard(name)
                 modifier = MODIFIER_KEYS.get(token)
@@ -487,13 +649,17 @@ class InputHub:
                 if name in self._hidden:
                     return
                 if not already_down:
+                    # O AltGr vale por Ctrl + Alt nos teclados que têm terceiro nível.
+                    alt_gr = {"ctrl"} if _WINDOWS and "alt_gr" in self._down and (
+                        _windows_key_is_down(VK.LCONTROL)) else set()
                     *required, emergency_key = self._emergency.split("+")
-                    # A emergência usa as transições físicas observadas pelo hook.
-                    if not modifier and token == emergency_key and all(mod in self._down.values() for mod in required):
+                    # A emergência usa as transições físicas, não o que o macro aperta ou solta.
+                    if not modifier and token == emergency_key and (
+                            alt_gr.union(self._down.values()).issuperset(required)):
                         self._hidden.add(name)
                         callback, combo = self._on_hotkey, self._emergency
                     else:
-                        mods = {
+                        mods = alt_gr | {
                             mod for held, mod in self._down.items()
                             if mod and (not _WINDOWS or held == name
                                         or _windows_key_is_down(_WIN_VKS[held]))
@@ -512,7 +678,7 @@ class InputHub:
         if callback is not None:
             callback(combo)
         else:
-            self._on_event(Event(0, "key", key=name, pressed=pressed))
+            self._on_event(Event(late, "key", key=name, pressed=pressed))
 
     def _on_move(self, x, y, injected=False):
         if not injected:
@@ -534,32 +700,26 @@ class Output:
         self._mouse = mouse.Controller()
 
     def send(self, event: Event, relative=False) -> float | None:
-        """Retorna o instante da tecla ou botão. Com `relative`, preserva a posição do cursor."""
+        """Retorna o instante da tecla ou botão. Com `relative`, preserva a posição do cursor.
+
+        Falha com OSError se o Windows recusar a entrada.
+        """
+        if event.kind == "wait":
+            return None
+        if _WINDOWS:
+            if event.kind == "key":
+                _send_key(_windows_output_key(event.key), event.pressed)
+                return perf_counter()
+            return self._in_pixels(self._send_windows_mouse, event, relative)
         if event.kind == "key":
-            if _WINDOWS:
-                key = _windows_output_key(event.key)
-            elif event.key.startswith("vk:"):
-                key = keyboard.KeyCode.from_vk(int(event.key[3:]))
-            else:
-                key = keyboard.Key[event.key]
+            key = (keyboard.KeyCode.from_vk(int(event.key[3:])) if event.key.startswith("vk:")
+                   else keyboard.Key[event.key])
             action = self._keyboard.press if event.pressed else self._keyboard.release
             action(key)
             return perf_counter()
-
-        if event.kind == "wait":
-            return
-        if _WINDOWS:
-            # Mantém as métricas e o cursor em pixels físicos nesta thread,
-            # inclusive quando o processo não foi inicializado pelo Qt.
-            previous = _user32.SetThreadDpiAwarenessContext(-3)  # PER_MONITOR_AWARE
-            try:
-                return self._send_windows_mouse(event, relative)
-            finally:
-                if previous:
-                    _user32.SetThreadDpiAwarenessContext(previous)
         if event.kind == "relative":
             self._mouse.move(event.dx, event.dy)
-            return
+            return None
         position = (event.x, event.y)
         if event.kind == "move" or not relative and self._mouse.position != position:
             self._mouse.position = position
@@ -567,31 +727,46 @@ class Output:
             action = self._mouse.press if event.pressed else self._mouse.release
             action(mouse.Button[event.button])
             return perf_counter()
-        elif event.kind == "scroll":
+        if event.kind == "scroll":
             self._mouse.scroll(event.dx, event.dy)
+
+    def nudge(self, event: Event) -> None:
+        """Mexe 1 px e volta logo após um clique: há jogo que só o processa quando o mouse anda."""
+        if _WINDOWS:
+            self._in_pixels(self._nudge, (event.x, event.y))
+
+    def _in_pixels(self, action, *args):
+        # Mantém as métricas e o cursor em pixels físicos nesta thread,
+        # inclusive quando o processo não foi inicializado pelo Qt.
+        previous = _user32.SetThreadDpiAwarenessContext(-3)  # PER_MONITOR_AWARE
+        try:
+            return action(*args)
+        finally:
+            if previous:
+                _user32.SetThreadDpiAwarenessContext(previous)
+
+    def _nudge(self, position):
+        _send_mouse(*_MOUSE_NUDGE)
+        _ensure_cursor_pixel(position)
 
     def _send_windows_mouse(self, event, relative):
         if event.kind == "relative":
             _send_mouse((0x2001, event.dx, event.dy, 0))  # MOVE | MOVE_NOCOALESCE
-            return
+            return None
         position = (event.x, event.y)
-        moved = event.kind == "move" or not relative and _windows_cursor_position() != position
-        if moved:
+        if event.kind == "move":
             _windows_move(position)
-        if event.kind == "button":
-            if moved:
-                sleep(0.015)
-            if event.pressed:
-                _send_mouse(*_MOUSE_NUDGE)
-                if not relative:
-                    _ensure_cursor_pixel(position)
-            released, pressed, data = mouse.Button[event.button].value
-            _send_mouse((pressed if event.pressed else released, 0, 0, data))
-            changed = perf_counter()
-            sleep(0.005)
-            _send_mouse(*_MOUSE_NUDGE)
-            if not relative:
-                _ensure_cursor_pixel(position)
-            return changed
-        elif event.kind == "scroll":
-            self._mouse.scroll(event.dx, event.dy)
+            return None
+        if not relative and _windows_cursor_position() != position:
+            # O player já deixa o cursor no lugar; aqui algo o tirou de lá.
+            _windows_move(position)
+            sleep(0.015)
+        if event.kind == "scroll":
+            wheels = ((0x0800, event.dy), (0x1000, event.dx))
+            _send_mouse(*((flag, 0, 0, steps * 120) for flag, steps in wheels if steps))
+            return None
+        if event.pressed and not relative:
+            self._nudge(position)
+        released, pressed, data = mouse.Button[event.button].value
+        _send_mouse((pressed if event.pressed else released, 0, 0, data))
+        return perf_counter()

@@ -6,12 +6,62 @@ from collections.abc import Sequence
 from dataclasses import replace
 from threading import TIMEOUT_MAX, Event as Signal, Lock, Thread, current_thread
 
-from .inputs import prioritize
+from .inputs import boost_thread, prioritize
 from .model import Event, Playback, Profile
+from .recorder import MOVE_SECONDS, append_motion
 
 # Pouco mais que um quadro a 30 FPS. Uma tecla que muda duas vezes no mesmo quadro o jogo
 # pode nem ver; um atraso menor que isso ele não percebe e o macro recupera.
 _FRAME_SECONDS = 0.035
+_GAP_SECONDS = 0.1  # para recuperar atraso, só encurta a espera entre ações que passe disto
+_HOVER_SECONDS = 0.017  # um quadro a 60 FPS com o cursor já no lugar do clique
+_NUDGE_SECONDS = 0.005
+_BEHIND_SECONDS = 0.01  # atraso em que os pontos de um trecho reto vão num envio só
+
+
+def _prepare(events: tuple[Event, ...], speed: float) -> list[Event]:
+    """Ajusta só o caminho do cursor livre: menos pontos, e no lugar um quadro antes do clique."""
+    frame = _FRAME_SECONDS * speed
+    result: list[Event] = []
+    held: set[str] = set()
+    cursor = None  # onde o macro deixou o cursor; None se não se sabe
+    turned = False
+    clicked_at = float("-inf")
+    for index, event in enumerate(events):
+        kind = event.kind
+        if kind == "move":
+            if held:
+                result.append(event)  # o caminho do arrasto importa
+            else:
+                append_motion(result, event, MOVE_SECONDS * speed)
+            cursor, turned = (event.x, event.y), False
+            continue
+        if kind == "wait" and index + 1 < len(events):
+            continue  # os tempos são absolutos: só a espera final conta
+        if kind == "relative":
+            cursor, turned = None, True
+        elif kind == "button":
+            place = (event.x, event.y)
+            if event.pressed and not held and not turned and not event.locked:
+                start = len(result)
+                while start and result[start - 1].kind == "move":
+                    start -= 1
+                before = result[start - 1] if start else None
+                if before is None or before.kind != "relative":
+                    ready = max(event.t - frame, clicked_at + frame, before.t if before else 0)
+                    arrived = result[-1].t if cursor == place else event.t - _HOVER_SECONDS * speed
+                    if start == len(result) and cursor == place:
+                        arrived = ready  # já estava parado lá
+                    if ready < arrived:
+                        while len(result) > start and result[-1].t >= ready:
+                            result.pop()
+                        result.append(Event(ready, "move", x=event.x, y=event.y))
+            (held.add if event.pressed else held.discard)(event.button)
+            clicked_at = event.t
+            if not turned and not event.locked:
+                cursor = place
+        result.append(event)
+    return result
 
 
 class Player:
@@ -20,12 +70,14 @@ class Player:
         self._on_progress = on_progress
         self._on_finish = on_finish
         self._ready = ready
+        self._nudge = getattr(output, "nudge", lambda event: None)
         self._lock = Lock()
         self._thread: Thread | None = None
         self._cancel = Signal()
         self._stop_pending = lambda: False
         self.position = (0, 1)  # passo da sequência e repetição dele
         self._changed: dict[tuple[str, str], float] = {}  # quando cada tecla ou botão mudou
+        self._prepared: dict[tuple[int, float], list[Event]] = {}
 
     @property
     def active(self) -> bool:
@@ -76,7 +128,7 @@ class Player:
                 if self._cancel.wait(min(delay - 0.02, TIMEOUT_MAX)):
                     return True
             else:
-                time.sleep(min(delay, 0.001))
+                time.sleep(min(delay, 0.005))
             delay = deadline - time.perf_counter()
         return self._cancel.is_set()
 
@@ -84,8 +136,10 @@ class Player:
              intro: tuple[Event, ...], intro_speed: float) -> None:
         error = None
         self._changed.clear()
+        self._prepared.clear()
         try:
             prioritize(True)
+            boost_thread()
             # Uma coleta completa percorre todos os eventos de todos os perfis e para as
             # threads por dezenas de ms. Congelado, o que já existe fica fora dela.
             gc.freeze()
@@ -111,32 +165,65 @@ class Player:
         deadline = (time.perf_counter() + playback.seconds
                     if playback.mode == "time" else float("inf"))
         cycle = 1
+        started = time.perf_counter()
         while playback.mode != "count" or cycle <= playback.count:
             for index, (events, speed, count) in enumerate(parts):
                 for repetition in range(1, count + 1):
-                    started = time.perf_counter()
-                    if self._cancel.is_set() or started >= deadline:
+                    if self._cancel.is_set() or time.perf_counter() >= deadline:
                         return
                     self.position = (index, repetition)
                     if self._on_progress is not None:
                         self._on_progress(cycle)
-                    self._play_cycle(events, speed, started, deadline)
-                    self._wait_until(started + 0.01)
+                    started = self._play_cycle(events, speed, started, deadline)
+                    self._wait_until(min(started, deadline))
             cycle += 1
 
     def _play_cycle(
         self, events: tuple[Event, ...], speed: float, started: float, deadline: float
-    ) -> None:
+    ) -> float:
+        """Toca uma vez e devolve a hora marcada para o ciclo seguinte."""
+        source = id(events), speed
+        if source not in self._prepared:
+            began = time.perf_counter()
+            self._prepared[source] = _prepare(events, speed)
+            started += time.perf_counter() - began
+        events = self._prepared[source]
+        begun = schedule = started
+        # Com algo apertado, o relógio é o de quando a primeira tecla de fato desceu: o giro e
+        # as solturas acontecem no mesmo ponto do caminho que na gravação.
+        clock = started
         held: dict[tuple[str, str], Event] = {}
+        acted = acted_at = None  # última mudança de tecla ou botão: hora gravada e hora real
+        cursor = None
+        arrived_at = float("-inf")
         position = (0, 0)
-        relative = False  # no meio de um giro com o cursor preso
         turned_at = None
+        nudge = None  # clique que ainda precisa do movimento de 1 px, e quando
         error = None
 
+        def locked(event):
+            """O jogo prendia o cursor neste clique? Reposicioná-lo giraria a câmera."""
+            if event.locked is not None:
+                return event.locked
+            # Macros antigos não dizem. O cursor só fica livre após 0,05 s, no tempo gravado e no real.
+            interval = event.t - turned_at if turned_at is not None else float("inf")
+            return min(interval, interval / speed) < 0.05
+
         def send(event):
-            if relative and event.kind in ("button", "scroll"):
+            nonlocal nudge
+            if event.kind in ("button", "scroll") and locked(event):
                 return self._output.send(event, relative=True)
-            return self._output.send(event)
+            sent_at = self._output.send(event)
+            if event.kind == "button":
+                nudge = (time.perf_counter() if sent_at is None else sent_at) + _NUDGE_SECONDS, event
+            return sent_at
+
+        def finish_click(limit=float("inf")):
+            nonlocal nudge
+            if nudge is not None:
+                (at, event), nudge = nudge, None
+                self._wait_until(min(at, limit))
+                self._nudge(event)
 
         try:
             index = 0
@@ -144,46 +231,68 @@ class Player:
                 event = events[index]
                 index += 1
                 control = changes = None
-                target = earliest = started + event.t / speed
+                due = target = clock + event.t / speed
                 if event.kind in ("key", "button"):
                     control = (event.kind, event.key if event.kind == "key" else event.button)
                     changes = event.pressed != (control in held)  # falso na repetição automática
-                    if changes and control in self._changed:
-                        earliest = max(target, self._changed[control] + _FRAME_SECONDS)
-                if self._wait_until(min(earliest, deadline)):
+                    changed_at = self._changed.get(control, float("-inf"))
+                    if changes and event.pressed:
+                        due = max(due, changed_at + _FRAME_SECONDS)
+                        if acted is not None:
+                            due = max(due, acted_at + min((event.t - acted) / speed, _GAP_SECONDS))
+                        if event.kind == "button" and cursor == (event.x, event.y) and not locked(event):
+                            due = max(due, arrived_at + _HOVER_SECONDS)
+                    elif changes:
+                        # Segurar mais ou menos que o gravado faz o personagem parar em outro lugar.
+                        ends = changed_at + (event.t - held[control].t) / speed
+                        if event.kind == "button" and any(kind == "key" for kind, _ in held):
+                            ends = target  # um clique atrasado não segura o giro nem o fim da caminhada
+                        due = max(ends, changed_at + _FRAME_SECONDS)
+                finish_click(min(due, deadline))
+                if self._wait_until(min(due, deadline)):
                     break
                 now = time.perf_counter()
                 if now >= deadline:
                     break
-                if now - target > _FRAME_SECONDS:
+                if not held and now - target > _FRAME_SECONDS:
                     # Correr atrás espremeria as próximas ações: o resto do ciclo anda junto.
-                    started += now - target
+                    schedule += now - target
+                    clock = schedule
                 if event.kind == "wait":
                     continue
-                # Junta os movimentos seguidos que já venceram, sem passar por cima de outra ação.
-                while (event.kind in ("move", "relative") and index < len(events)
-                       and events[index].kind == event.kind
-                       and started + events[index].t / speed <= now):
-                    following = events[index]
+                # Muito atrás, só os pontos no meio de um trecho reto se perdem. Giro nunca é juntado.
+                while (event.kind == "move" and index < len(events) and events[index].kind == "move"
+                       and clock + events[index].t / speed <= now - _BEHIND_SECONDS
+                       and (event.x - position[0]) * (events[index].x - event.x) >= 0
+                       and (event.y - position[1]) * (events[index].y - event.y) >= 0):
+                    event = events[index]
                     index += 1
-                    event = replace(following, dx=event.dx + following.dx, dy=event.dy + following.dy)
                 if event.kind in ("move", "relative"):
                     turned_at = event.t if event.kind == "relative" else None
-                # O cursor só fica livre após 0,05 s tanto no tempo gravado quanto no real.
-                interval = event.t - turned_at if turned_at is not None else 0
-                relative = turned_at is not None and min(interval, interval / speed) < 0.05
                 if event.kind in ("move", "button", "scroll"):
                     position = (event.x, event.y)
-                if control is not None:
-                    if event.pressed:
-                        held[control] = event
-                    changed = send(event)
-                    if changes:
-                        self._changed[control] = time.perf_counter() if changed is None else changed
-                    if not event.pressed:
-                        held.pop(control, None)
-                else:
+                if control is None:
                     send(event)
+                    if event.kind == "relative":
+                        cursor = None
+                    elif event.kind == "move" and cursor != position:
+                        cursor, arrived_at = position, time.perf_counter()
+                    continue
+                if event.pressed and changes:
+                    held[control] = event
+                sent_at = send(event)
+                if not changes:
+                    continue
+                self._changed[control] = acted_at = now if sent_at is None else sent_at
+                acted = event.t
+                if not event.pressed:
+                    # O toque alongado até um quadro não empurra a ação seguinte.
+                    acted_at -= max(0, _FRAME_SECONDS - (event.t - held[control].t) / speed)
+                    del held[control]  # só depois de a soltura dar certo
+                    if not held:
+                        clock = schedule
+                elif len(held) == 1:
+                    clock = max(schedule, acted_at - event.t / speed)
         except Exception as exc:
             error = exc
         finally:
@@ -191,6 +300,7 @@ class Player:
                 if error is None and control in self._changed:
                     self._wait_until(self._changed[control] + _FRAME_SECONDS)  # não espera se parou
                 try:
+                    finish_click()
                     if event.kind == "button":
                         event = replace(event, x=position[0], y=position[1])
                     changed = send(replace(event, pressed=False))
@@ -198,5 +308,14 @@ class Player:
                 except Exception as exc:
                     if error is None:
                         error = exc
+            try:
+                finish_click()
+            except Exception as exc:
+                if error is None:
+                    error = exc
         if error is not None:
             raise error
+        # Um ciclo que acaba no prazo não empurra o seguinte.
+        following = max(schedule + (events[-1].t if events else 0) / speed, begun + 0.01)
+        now = time.perf_counter()
+        return following if now - following <= _FRAME_SECONDS else now

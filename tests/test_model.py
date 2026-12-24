@@ -132,3 +132,15 @@ def test_impossible_hotkeys_are_rejected(field, key):
 @pytest.mark.parametrize("key", ["ctrl+f10", "alt+a", "shift+vk:107", "vk:57357", "ç"])
 def test_captured_hotkey_formats_remain_valid(key):
     assert settings_from_dict({"stop_hotkey": key}).stop_hotkey == key
+
+
+def test_locked_click_survives_disk_and_old_files_still_open():
+    profile = sample()
+    profile.events = [Event(0, "button", button="left", pressed=True, locked=True),
+                      Event(1, "button", button="left", locked=False), Event(2, "scroll", dy=1)]
+    data = json.loads(json.dumps(to_dict(profile)))
+    assert profile_from_dict(data).events == profile.events
+    assert "locked" not in data["events"][2]  # como nos arquivos antigos
+    data["events"][0]["locked"] = 1
+    with pytest.raises(ValueError):
+        profile_from_dict(data)
