@@ -9,14 +9,15 @@ O Encore grava ações do mouse e do teclado e repete a macro no Windows.
 - Ajustar a velocidade de 0,5x a 10x.
 - Repetir por quantidade, por tempo ou sem parar.
 - Em **Ao iniciar**, escolha outro perfil para rodar uma vez antes da repetição.
+- Em **Nova sequência**, toque vários perfis em ordem, cada um quantas vezes quiser. Por exemplo: "Farm" 10 vezes, depois "Vender" 1 vez, e repetir tudo.
 - Parada de emergência e contagem antes de gravar.
-- Exportar e importar perfis.
+- Exportar e importar perfis. Sequências não são exportadas, porque dependem dos outros perfis.
 
 Atalhos padrão: **F8** grava, **F9** repete e **F10** para tudo.
 
 ## Baixar
 
-Abra a aba **Actions** do repositório (é preciso estar logado no GitHub), selecione uma execução concluída e baixe o artifact **Encore** em `.zip`. Ele contém `Encore.exe`.
+Abra a aba **Actions** do repositório (é preciso estar logado no GitHub), selecione uma execução concluída e baixe o artifact **Encore** em `.zip`. Ele contém `Encore 1.0.exe`.
 
 ## Rodar do código
 
@@ -35,7 +36,7 @@ Para gerar o executável:
 pyinstaller encore.spec
 ```
 
-O arquivo será criado em `dist\Encore.exe`.
+O arquivo será criado em `dist\Encore 1.0.exe`.
 
 ## Limitações
 

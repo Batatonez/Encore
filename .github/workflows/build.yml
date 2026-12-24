@@ -19,50 +19,156 @@ jobs:
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m pytest
       - run: pyinstaller encore.spec
-      - name: Report executable size
+      - name: Read executable name
+        shell: pwsh
+        run: |
+          $name = python -c "from encore import WINDOWS_EXE_NAME; print(WINDOWS_EXE_NAME)"
+          "ENCORE_EXE=dist/$name" >> $env:GITHUB_ENV
+      - name: Verify embedded icon and report executable size
         shell: pwsh
         run: |
           @'
+          import os
           from pathlib import Path
-          from PyInstaller.archive.readers import CArchiveReader
+          from struct import unpack_from
 
-          exe = Path("dist/Encore.exe")
+          from PyInstaller.archive.readers import CArchiveReader
+          from PyInstaller.utils.win32.winresource import get_resources
+
+          exe = Path(os.environ["ENCORE_EXE"])
+          ico = Path("encore/ui/assets/encore.ico").read_bytes()
+          count = unpack_from("<H", ico, 4)[0]
+          expected = []
+          for index in range(count):
+              entry = 6 + 16 * index
+              size, offset = unpack_from("<II", ico, entry + 8)
+              expected.append((ico[entry:entry + 12], ico[offset:offset + size]))
+
+          resources = get_resources(str(exe.resolve()), types=[3, 14])
+          for languages in resources[14].values():
+              for language, group in languages.items():
+                  actual = []
+                  for index in range(unpack_from("<H", group, 4)[0]):
+                      entry = 6 + 14 * index
+                      icon_id = unpack_from("<H", group, entry + 12)[0]
+                      actual.append((group[entry:entry + 12], resources[3][icon_id][language]))
+                  if actual != expected:
+                      raise SystemExit("Embedded icon differs from encore.ico")
+          print(f"Verified {count} embedded icon images.")
           print(f"{exe.name}: {exe.stat().st_size / 1_000_000:.2f} MB")
           print("Top 25 archive entries by stored size (bytes):")
-          entries = CArchiveReader(str(exe)).toc.items()
-          for name, entry in sorted(entries, key=lambda item: item[1][1], reverse=True)[:25]:
+          entries = CArchiveReader(str(exe)).toc
+          if not any(Path(name).name.lower() == "qico.dll" for name in entries):
+              raise SystemExit("Qt ICO plugin (qico.dll) missing from executable archive")
+          print("Verified qico.dll in executable archive.")
+          for name, entry in sorted(entries.items(), key=lambda item: item[1][1], reverse=True)[:25]:
               print(f"{entry[1]:>10,d}  {name}")
           '@ | python -
       - name: Capture app screen
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $exe = Start-Process "$PWD\dist\Encore.exe" -PassThru
-          $deadline = (Get-Date).AddSeconds(30)
-          $window = $null
-          $failure = $null
+          $exePath = (Resolve-Path -LiteralPath $env:ENCORE_EXE).Path
+          $processName = [IO.Path]::GetFileNameWithoutExtension($exePath)
+          Start-Process -FilePath $exePath
           try {
-            while ((Get-Date) -lt $deadline) {
-              $processes = @(Get-Process Encore -ErrorAction SilentlyContinue)
-              if ($exe.HasExited -and !$processes) { $failure = 'Encore process exited before its window appeared.'; break }
-              $window = $processes | Where-Object MainWindowHandle | Select-Object -First 1
-              if ($window) {
-                Start-Sleep -Seconds 3
-                if (!(Get-Process Encore -ErrorAction SilentlyContinue)) { $failure = 'Encore process exited before the screen was captured.' }
-                break
-              }
-              Start-Sleep -Milliseconds 250
-            }
-            if (!$window -and !$failure) { $failure = 'Encore window did not appear within 30 seconds.' }
+            @'
+          import os
+          import time
+          from ctypes import (POINTER, byref, c_size_t, c_ssize_t, create_unicode_buffer,
+                              windll, wintypes as w, WINFUNCTYPE)
+
+          def bind(dll, name, result, *args):
+              function = getattr(dll, name)
+              function.argtypes = args
+              function.restype = result
+              return function
+
+          user32 = windll.user32
+          kernel32 = windll.kernel32
+          callback = WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+          enum_windows = bind(user32, "EnumWindows", w.BOOL, callback, w.LPARAM)
+          visible = bind(user32, "IsWindowVisible", w.BOOL, w.HWND)
+          get_pid = bind(user32, "GetWindowThreadProcessId", w.DWORD, w.HWND, POINTER(w.DWORD))
+          get_title = bind(user32, "GetWindowTextW", w.INT, w.HWND, w.LPWSTR, w.INT)
+          get_class = bind(user32, "GetClassNameW", w.INT, w.HWND, w.LPWSTR, w.INT)
+          get_class_icon = bind(user32, "GetClassLongPtrW", c_size_t, w.HWND, w.INT)
+          send = bind(user32, "SendMessageTimeoutW", c_ssize_t, w.HWND, w.UINT,
+                      w.WPARAM, w.LPARAM, w.UINT, w.UINT, POINTER(c_size_t))
+          open_process = bind(kernel32, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+          process_path = bind(kernel32, "QueryFullProcessImageNameW", w.BOOL,
+                              w.HANDLE, w.DWORD, w.LPWSTR, POINTER(w.DWORD))
+          close = bind(kernel32, "CloseHandle", w.BOOL, w.HANDLE)
+          exe = os.path.normcase(os.path.abspath(os.environ["ENCORE_EXE"]))
+
+          def is_encore(pid):
+              process = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+              if not process:
+                  return False
+              try:
+                  path = create_unicode_buffer(32768)
+                  size = w.DWORD(len(path))
+                  return bool(process_path(process, 0, path, byref(size))
+                              and os.path.normcase(path.value) == exe)
+              finally:
+                  close(process)
+
+          windows = []
+
+          @callback
+          def collect(hwnd, _):
+              if visible(hwnd):
+                  pid = w.DWORD()
+                  get_pid(hwnd, byref(pid))
+                  if is_encore(pid.value):
+                      title = create_unicode_buffer(1024)
+                      get_title(hwnd, title, len(title))
+                      windows.append((hwnd, pid.value, title.value))
+              return True
+
+          deadline = time.monotonic() + 30
+          while True:
+              windows.clear()
+              enum_windows(collect, 0)
+              if any(title == "Encore" for _, _, title in windows):
+                  time.sleep(3)
+                  windows.clear()
+                  enum_windows(collect, 0)
+                  break
+              if time.monotonic() >= deadline:
+                  break
+              time.sleep(0.25)
+
+          def get_icon(hwnd, kind):
+              icon = c_size_t()
+              if send(hwnd, 0x007F, kind, 0, 0x0002, 3000, byref(icon)):
+                  return icon.value
+              return 0
+
+          found = False
+          for hwnd, pid, title in windows:
+              cls = create_unicode_buffer(256)
+              get_class(hwnd, cls, len(cls))
+              small, small2, big = (get_icon(hwnd, kind) for kind in (0, 2, 1))
+              print(f"PID={pid} HWND={hwnd:#x} title={title!r} class={cls.value!r} "
+                    f"ICON_SMALL={small:#x} ICON_SMALL2={small2:#x} ICON_BIG={big:#x} "
+                    f"GCLP_HICONSM={get_class_icon(hwnd, -34):#x} "
+                    f"GCLP_HICON={get_class_icon(hwnd, -14):#x}")
+              if title == "Encore" and big and (small or small2):
+                  found = True
+          if not found:
+              raise SystemExit("No visible Encore window with ICON_BIG and ICON_SMALL or ICON_SMALL2")
+
+          '@ | python -
+            if ($LASTEXITCODE -ne 0) { throw 'Encore window verification failed.' }
           } finally {
             $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
             $bitmap = [Drawing.Bitmap]::new($screen.Width, $screen.Height)
             try {
               [Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($screen.Location, [Drawing.Point]::Empty, $bitmap.Size)
               $bitmap.Save("$PWD\dist\tela.png", [Drawing.Imaging.ImageFormat]::Png)
-            } finally { $bitmap.Dispose(); Get-Process Encore -ErrorAction SilentlyContinue | Stop-Process -Force }
+            } finally { $bitmap.Dispose(); Get-Process -Name $processName -ErrorAction SilentlyContinue | Stop-Process -Force }
           }
-          if ($failure) { throw $failure }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -72,4 +178,4 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: Encore
-          path: dist/Encore.exe
+          path: ${{ env.ENCORE_EXE }}

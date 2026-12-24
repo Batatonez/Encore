@@ -1,14 +1,18 @@
 """A barra do Encore e o painel que abre embaixo dela."""
 
+from dataclasses import replace
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QRect, QStandardPaths, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEvent, QEasingCurve, QRect, QSize, QStandardPaths, Qt, QTimer, QVariantAnimation
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QListWidget, QListWidgetItem,
     QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
+from encore import __version__
+from encore.model import MAX_STEP_COUNT, Profile, Step
 from encore.ui import style
 from encore.ui.controller import Controller, State, duration, format_hotkey
 from encore.ui.editor import Editor
@@ -38,6 +42,52 @@ def _with_hotkey(text: str, combo: str) -> str:
     return f"{text} ({format_hotkey(combo)})" if combo else text
 
 
+def _picker(role: str) -> tuple[QPushButton, QLabel, QLabel]:
+    """Botão que abre uma lista de perfis: ele, o nome escolhido e a seta."""
+    button = QPushButton()
+    button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+    inside = QHBoxLayout(button)
+    inside.setContentsMargins(12, 0, 8, 0)
+    inside.setSpacing(4)
+    name, arrow = label(role=role), QLabel()
+    arrow.setPixmap(style.pixmap("down", style.MUTED, 16))
+    for item in (name, arrow):
+        item.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    inside.addWidget(name, 1)
+    inside.addWidget(arrow)
+    return button, name, arrow
+
+
+def _count_steps(count: int) -> str:
+    return "1 passo" if count == 1 else f"{count} passos"
+
+
+class StepRow(QWidget):
+    """Um passo da sequência: perfil, quantas vezes, ordem e excluir."""
+
+    def __init__(self, index: int):
+        super().__init__()
+        self.index = index
+        self.picker, self.name, self.arrow = _picker("")
+        self.name.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.count = Stepper(f"Vezes do passo {index + 1}", 1, MAX_STEP_COUNT, suffix="x", width=104)
+        self.up = IconButton("up", f"Subir passo {index + 1}", "order")
+        self.down = IconButton("down", f"Descer passo {index + 1}", "order")
+        self.trash = IconButton("trash", f"Tirar passo {index + 1}")
+        order = QVBoxLayout()
+        order.setSpacing(0)
+        for button in (self.up, self.down):
+            button.setIconSize(QSize(16, 16))
+            order.addWidget(button)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        row.addWidget(self.picker, 1)
+        row.addWidget(self.count)
+        row.addLayout(order)
+        row.addWidget(self.trash)
+
+
 def _documents() -> str:
     return QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
 
@@ -53,6 +103,7 @@ class Window(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._apply_flags()
+        self.setWindowIcon(QGuiApplication.windowIcon())
 
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
@@ -97,21 +148,10 @@ class Window(QWidget):
         self.play_button = IconButton("play", "Repetir", "transport")
         self.play_button.clicked.connect(lambda: c.toggle_play())
 
-        self.selector = QPushButton()
+        self.selector, self.selector_name, self.selector_arrow = _picker("name")
         self.selector.setProperty("kind", "selector")
-        self.selector.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.selector.setFixedWidth(172)
         self.selector.clicked.connect(lambda: self._open_menu())
-        inside = QHBoxLayout(self.selector)
-        inside.setContentsMargins(12, 0, 8, 0)
-        inside.setSpacing(4)
-        self.selector_name = label(role="name")
-        self.selector_arrow = arrow = QLabel()
-        arrow.setPixmap(style.pixmap("down", style.MUTED, 16))
-        for item in (self.selector_name, arrow):
-            item.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        inside.addWidget(self.selector_name, 1)
-        inside.addWidget(arrow)
 
         self.status = label(role="muted", size=12)
         self.figure = label(size=18)
@@ -237,6 +277,11 @@ class Window(QWidget):
         actions.setSpacing(4)
         actions.addWidget(new, 1)
         actions.addWidget(import_button)
+        new_sequence = QPushButton("Nova sequência")
+        new_sequence.setIcon(style.icon("plus"))
+        new_sequence.setFont(style.font())
+        new_sequence.setToolTip("Toca vários perfis em ordem")
+        new_sequence.clicked.connect(lambda: self._new_sequence())
         side = QWidget()
         side.setFixedWidth(220)
         left = QVBoxLayout(side)
@@ -244,6 +289,7 @@ class Window(QWidget):
         left.setSpacing(8)
         left.addWidget(self.list, 1)
         left.addLayout(actions)
+        left.addWidget(new_sequence)
 
         self.name_edit = NameEdit()
         self.name_edit.setFont(style.font(16, QFont.Weight.Medium))
@@ -258,6 +304,8 @@ class Window(QWidget):
             button = IconButton(icon, tip)
             button.clicked.connect(lambda _=False, action=action: action())
             header.addWidget(button)
+            if icon == "export":
+                self.export_button = button
         self.summary = label(role="muted", size=12)
 
         self.edit_button = QPushButton("Editar ações")
@@ -266,6 +314,14 @@ class Window(QWidget):
         self.edit_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.edit_button.setAccessibleDescription("Ver, apagar e mudar o tempo do que o macro faz")
         self.edit_button.clicked.connect(lambda: self._open_editor())
+        self.undo_recording_button = QPushButton("Desfazer gravação")
+        self.undo_recording_button.setFont(style.font())
+        self.undo_recording_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.undo_recording_button.clicked.connect(c.undo_recording)
+        edit_row = QHBoxLayout()
+        edit_row.addWidget(self.edit_button)
+        edit_row.addWidget(self.undo_recording_button)
+        edit_row.addStretch()
 
         self.speed_presets = Segmented(SPEEDS, "Velocidade")
         self.speed_presets.chosen.connect(lambda value: c.set_playback(speed=value))
@@ -275,6 +331,31 @@ class Window(QWidget):
         speed_row.setSpacing(8)
         speed_row.addWidget(self.speed_presets, 1)
         speed_row.addWidget(self.speed)
+
+        self.macro_part = QWidget()
+        macro = QVBoxLayout(self.macro_part)
+        macro.setContentsMargins(0, 0, 0, 0)
+        macro.setSpacing(0)
+        macro.addLayout(edit_row)
+        macro.addSpacing(16)
+        macro.addWidget(label("Velocidade", "secondary"))
+        macro.addSpacing(8)
+        macro.addLayout(speed_row)
+
+        self.step_rows: list[StepRow] = []
+        self.add_step = QPushButton("Adicionar perfil")
+        self.add_step.setIcon(style.icon("plus"))
+        self.add_step.setFont(style.font())
+        self.add_step.clicked.connect(lambda: self._pick_step(len(self.step_rows)))
+        self.steps_hint = label(role="secondary")
+        self.steps_hint.setWordWrap(True)
+        self.steps_hint.setContentsMargins(0, 0, 0, 4)
+        self.steps_part = QWidget()
+        self.steps_column = QVBoxLayout(self.steps_part)
+        self.steps_column.setContentsMargins(0, 0, 0, 0)
+        self.steps_column.setSpacing(4)
+        self.steps_column.addWidget(self.steps_hint)
+        self.steps_column.addWidget(self.add_step)
 
         self.mode = Segmented(MODES, "Repetir")
         self.mode.chosen.connect(lambda value: c.set_playback(mode=value))
@@ -298,21 +379,10 @@ class Window(QWidget):
             row.addStretch()
             self.amount.addWidget(holder)
 
-        self.start_selector = QPushButton()
+        self.start_selector, self.start_name, self.start_arrow = _picker("secondary")
         self.start_selector.setProperty("kind", "selector")
-        self.start_selector.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.start_selector.setAccessibleDescription("Roda uma vez antes de repetir")
-        self.start_selector.clicked.connect(lambda: self._open_menu(start=True))
-        inside = QHBoxLayout(self.start_selector)
-        inside.setContentsMargins(12, 0, 8, 0)
-        inside.setSpacing(4)
-        self.start_name = label(role="secondary")
-        self.start_arrow = arrow = QLabel()
-        arrow.setPixmap(style.pixmap("down", style.MUTED, 16))
-        for item in (self.start_name, arrow):
-            item.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        inside.addWidget(self.start_name, 1)
-        inside.addWidget(arrow)
+        self.start_selector.clicked.connect(lambda: self._pick_start())
 
         self.profile_hotkey = self._hotkey_field("profile", "Atalho do perfil")
         self.clear_hotkey = IconButton("close", "Limpar atalho")
@@ -330,11 +400,8 @@ class Window(QWidget):
         right.addLayout(header)
         right.addWidget(self.summary)
         right.addSpacing(12)
-        right.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignLeft)
-        right.addSpacing(16)
-        right.addWidget(label("Velocidade", "secondary"))
-        right.addSpacing(8)
-        right.addLayout(speed_row)
+        right.addWidget(self.macro_part)
+        right.addWidget(self.steps_part)
         right.addSpacing(16)
         right.addWidget(label("Repetir", "secondary"))
         right.addSpacing(8)
@@ -348,7 +415,8 @@ class Window(QWidget):
         right.addSpacing(4)
         right.addWidget(label("Roda uma vez antes de repetir", "muted", size=12))
         right.addSpacing(16)
-        right.addWidget(label("Atalho para repetir este perfil", "secondary"))
+        self.hotkey_title = label(role="secondary")
+        right.addWidget(self.hotkey_title)
         right.addSpacing(8)
         right.addLayout(hotkey_row)
         right.addStretch()
@@ -357,7 +425,8 @@ class Window(QWidget):
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setWordWrap(True)
         self.detail_stack = QStackedWidget()
-        self.detail_stack.addWidget(_scrolling(detail))
+        self._scroll = _scrolling(detail)
+        self.detail_stack.addWidget(self._scroll)
         self.detail_stack.addWidget(self.empty)
 
         row = QHBoxLayout(page)
@@ -408,6 +477,7 @@ class Window(QWidget):
             row.addWidget(control)
             column.addWidget(holder)
         column.addStretch()
+        column.addWidget(label(f"Encore {__version__}", "muted", 12))
         return _scrolling(page)
 
     def _hotkey_field(self, target: str, name: str) -> HotkeyField:
@@ -486,22 +556,37 @@ class Window(QWidget):
         elif c.state is State.PLAYING:
             playback = c.current.playback
             status, figure, color = "Repetindo", f"Ciclo {c.cycle}", style.ACCENT
-            if playback.mode == "count":
+            if c.playing_steps:
+                index, repetition = c.player.position
+                step, count = c.playing_steps[index]
+                status, figure = f"Ciclo {c.cycle}: {step.name}", f"{repetition} de {count}"
+            elif playback.mode == "count":
                 figure = f"{c.cycle} de {playback.count}"
-        elif c.current and c.current.events:
-            status, figure = "Pronto", format_time(duration(c.current))
+        elif c.current and (c.current.events or c.playable_steps(c.current)):
+            status, figure = "Pronto", format_time(self._duration(c.current))
             color = style.SECONDARY  # o número só acende quando algo está rodando
         else:
             status, figure, color, size = "Pronto", "Sem macro", style.SECONDARY, 15
+            if c.current and c.current.steps == []:
+                figure = "Sem passos"
         if len(figure) > 11:
             size = 12
-        self.status.setText(status)
+        shown = self.status.fontMetrics().elidedText(
+            status, Qt.TextElideMode.ElideRight, self.figure.width())
+        self.status.setText(shown)
+        self.status.setToolTip(tip("" if shown == status else status))
         self.figure.setFont(style.font(size))
         initiating = status == "Iniciando"
         self.figure.setText(self.figure.fontMetrics().elidedText(
             figure, Qt.TextElideMode.ElideRight, self.figure.width()) if initiating else figure)
         self.figure.setToolTip(tip(figure) if initiating else "")
         self.figure.setStyleSheet(f"color: {color};")
+
+    def _duration(self, profile: Profile) -> float:
+        if profile.steps is None:
+            return duration(profile)
+        return sum(duration(step) / step.playback.speed * count
+                   for step, count in self.controller.playable_steps(profile))
 
     def _refresh_list(self) -> None:
         c = self.controller
@@ -510,8 +595,11 @@ class Window(QWidget):
         for profile in c.profiles:
             item = QListWidgetItem(profile.name)
             item.setData(Qt.ItemDataRole.UserRole, profile.id)
-            item.setData(Qt.ItemDataRole.UserRole + 1,
-                         format_time(duration(profile)) if profile.events else "vazio")
+            if profile.steps is None:
+                size = format_time(duration(profile)) if profile.events else "vazio"
+            else:
+                size = _count_steps(len(profile.steps)) if profile.steps else "sem passos"
+            item.setData(Qt.ItemDataRole.UserRole + 1, size)
             item.setToolTip(tip(_with_hotkey(profile.name, profile.hotkey)))
             self.list.addItem(item)
             if profile is c.current:
@@ -528,8 +616,17 @@ class Window(QWidget):
             self.empty.setText(f"Nenhum perfil ainda\n{how} para gravar o primeiro macro")
             return
         self.name_edit.set_name(profile.name)
+        sequence = profile.steps is not None
+        self.macro_part.setVisible(not sequence)
+        self.steps_part.setVisible(sequence)
+        self.export_button.setVisible(not sequence)  # o arquivo iria sem os perfis dos passos
+        self.hotkey_title.setText(
+            f"Atalho para repetir {'esta sequência' if sequence else 'este perfil'}")
         self.edit_button.setEnabled(bool(profile.events))
-        if profile.events:
+        self.undo_recording_button.setVisible(c.can_undo_recording)
+        if sequence:
+            self._refresh_steps(profile)
+        elif profile.events:
             count = f"{len(profile.events):,}".replace(",", ".")
             self.summary.setText(f"{format_time(duration(profile))} de macro, "
                                  f"{count} {'evento' if count == '1' else 'eventos'}")
@@ -547,13 +644,53 @@ class Window(QWidget):
         key = format_hotkey(c.settings.play_hotkey)
         self.forever_hint.setText(f"Até você apertar {key}" if key else "Até você apertar Parar")
         name = next((other.name for other in c.profiles
-                     if other is not profile and other.id == profile.start_profile_id), "Nada")
+                     if other is not profile and other.steps is None and other.id == profile.start_profile_id), "Nada")
         self.start_name.setText(self.start_name.fontMetrics().elidedText(
             name, Qt.TextElideMode.ElideRight, 230))
         self.start_selector.setAccessibleName(f"Ao iniciar: {name}")
         self.start_selector.setToolTip(tip(name))
         self.profile_hotkey.show_state(format_hotkey(profile.hotkey), c.capturing == "profile")
         self.clear_hotkey.setVisible(bool(profile.hotkey))
+
+    def _refresh_steps(self, sequence: Profile) -> None:
+        c = self.controller
+        steps = sequence.steps
+        while len(self.step_rows) > len(steps):
+            row = self.step_rows.pop()
+            row.hide()
+            row.deleteLater()  # pode ser a lixeira desta linha que está avisando
+        while len(self.step_rows) < len(steps):
+            row = self._build_step(len(self.step_rows))
+            self.step_rows.append(row)
+            self.steps_column.insertWidget(row.index, row)
+        idle = c.state is State.IDLE
+        profiles = {p.id: p for p in c.macros}
+        for row, step in zip(self.step_rows, steps):
+            profile = profiles.get(step.profile_id)
+            name = profile.name if profile else "Perfil ausente"
+            skipped = not (profile and profile.events)
+            row.name.setText(row.name.fontMetrics().elidedText(
+                name, Qt.TextElideMode.ElideRight, 76))
+            restyle(row.name, "role", "muted" if skipped else "")
+            row.arrow.setPixmap(style.pixmap("down", style.MUTED if idle else style.DISABLED, 16))
+            full = f"{name}, sem macro: este passo é pulado" if skipped else name
+            row.picker.setToolTip(tip(full))
+            row.picker.setAccessibleName(f"Passo {row.index + 1}: {full}")
+            row.count.set_value(step.count)
+            row.up.setEnabled(row.index > 0)
+            row.down.setEnabled(row.index < len(steps) - 1)
+        self.steps_hint.setVisible(not steps)
+        self.steps_hint.setText("Escolha os perfis na ordem em que devem tocar" if profiles else
+                                "Grave um perfil primeiro. Depois ele aparece aqui para escolher")
+        self.add_step.setEnabled(bool(profiles))
+        if not steps:
+            self.summary.setText("Sequência sem passos")
+            return
+        parts = [_count_steps(len(steps)), f"{format_time(self._duration(sequence))} por ciclo"]
+        skipped = len(steps) - len(c.playable_steps(sequence))
+        if skipped:
+            parts.append("1 sem macro" if skipped == 1 else f"{skipped} sem macro")
+        self.summary.setText(", ".join(parts))
 
     def show_notice(self, text: str, error: bool) -> None:
         self.notice_icon.setPixmap(style.pixmap("alert" if error else "info",
@@ -580,37 +717,109 @@ class Window(QWidget):
 
     # Ações
 
-    def _open_menu(self, start: bool = False) -> None:
-        c = self.controller
+    def _menu(self, anchor: QPushButton) -> QMenu:
         menu = QMenu(self)
         menu.setWindowFlags(menu.windowFlags() | Qt.WindowType.FramelessWindowHint
                             | Qt.WindowType.NoDropShadowWindowHint)
         menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         menu.setFont(style.font())
-        selector = self.start_selector if start else self.selector
-        menu.setMinimumWidth(selector.width())
-        if start:
-            nothing = menu.addAction("Nada")
-            nothing.setCheckable(True)
-            nothing.setChecked(not any(p is not c.current and p.id == c.current.start_profile_id
-                                       for p in c.profiles))
-            nothing.triggered.connect(lambda: c.set_start_profile(""))
-        for profile in c.profiles:
-            if start and profile is c.current:
-                continue
-            # Depois do tab, o Qt alinha o texto à direita como atalho.
-            name = profile.name.replace("\t", " ").replace("&", "&&")
-            action = menu.addAction(name if start else f"{name}\t{format_hotkey(profile.hotkey)}")
-            action.setCheckable(True)
-            action.setChecked(profile.id == c.current.start_profile_id if start else profile is c.current)
-            select = c.set_start_profile if start else c.select
-            action.triggered.connect(lambda _=False, id=profile.id: select(id))
-        if not start:
-            if c.profiles:
-                menu.addSeparator()
-            menu.addAction("Novo perfil").triggered.connect(lambda: self._new_profile())
-        menu.exec(selector.mapToGlobal(selector.rect().bottomLeft()))
+        menu.setMinimumWidth(anchor.width())
+        return menu
+
+    def _add_profile(self, menu: QMenu, profile: Profile, hotkey: str, checked: bool, choose) -> None:
+        # Depois do tab, o Qt alinha o texto à direita como atalho.
+        name = profile.name.replace("\t", " ").replace("&", "&&")
+        action = menu.addAction(name + hotkey)
+        action.setCheckable(True)
+        action.setChecked(checked)
+        action.triggered.connect(lambda: choose(profile.id))
+
+    def _show_menu(self, menu: QMenu, anchor: QPushButton) -> None:
+        menu.exec(anchor.mapToGlobal(anchor.rect().bottomLeft()))
         menu.deleteLater()
+
+    def _open_menu(self) -> None:
+        c = self.controller
+        menu = self._menu(self.selector)
+        for profile in c.profiles:
+            self._add_profile(menu, profile, f"\t{format_hotkey(profile.hotkey)}",
+                              profile is c.current, c.select)
+        if c.profiles:
+            menu.addSeparator()
+        menu.addAction("Novo perfil").triggered.connect(lambda: self._new_profile())
+        menu.addAction("Nova sequência").triggered.connect(lambda: self._new_sequence())
+        self._show_menu(menu, self.selector)
+
+    def _pick_start(self) -> None:
+        c = self.controller
+        chosen = c.current.start_profile_id
+        menu = self._menu(self.start_selector)
+        options = [p for p in c.macros if p is not c.current]
+        nothing = menu.addAction("Nada")
+        nothing.setCheckable(True)
+        nothing.setChecked(not any(p.id == chosen for p in options))
+        nothing.triggered.connect(lambda: c.set_start_profile(""))
+        for profile in options:
+            self._add_profile(menu, profile, "", profile.id == chosen, c.set_start_profile)
+        self._show_menu(menu, self.start_selector)
+
+    # Passos da sequência
+
+    def _build_step(self, index: int) -> StepRow:
+        row = StepRow(index)
+        row.picker.clicked.connect(lambda: self._pick_step(index))
+        row.count.changed.connect(lambda count: self._set_step(index, count=count))
+        row.up.clicked.connect(lambda: self._move_step(index, -1))
+        row.down.clicked.connect(lambda: self._move_step(index, 1))
+        row.trash.clicked.connect(lambda: self._remove_step(index))
+        return row
+
+    def _pick_step(self, index: int) -> None:
+        """Troca o perfil do passo, ou acrescenta um passo no fim."""
+        c = self.controller
+        sequence = c.current
+        adding = index == len(sequence.steps)
+        chosen = "" if adding else sequence.steps[index].profile_id
+
+        def choose(profile_id: str) -> None:
+            if c.current is not sequence:
+                return  # um atalho trocou de perfil com o menu aberto
+            if adding:
+                c.set_steps(sequence, [*sequence.steps, Step(profile_id)])
+                QTimer.singleShot(0, lambda: self._scroll.ensureWidgetVisible(self.add_step))
+            else:
+                self._set_step(index, profile_id=profile_id)
+
+        anchor = self.add_step if adding else self.step_rows[index].picker
+        menu = self._menu(anchor)
+        for profile in c.macros:
+            self._add_profile(menu, profile, "", profile.id == chosen, choose)
+        self._show_menu(menu, anchor)
+
+    def _set_step(self, index: int, **values) -> None:
+        sequence = self.controller.current
+        steps = list(sequence.steps)
+        steps[index] = replace(steps[index], **values)
+        self.controller.set_steps(sequence, steps)
+
+    def _move_step(self, index: int, by: int) -> None:
+        sequence = self.controller.current
+        steps = list(sequence.steps)
+        steps.insert(index + by, steps.pop(index))
+        keyboard = self.focusWidget() in (self.step_rows[index].up, self.step_rows[index].down)
+        self.controller.set_steps(sequence, steps)
+        if keyboard:  # o foco acompanha o passo; na ponta, passa para a seta que ainda serve
+            row = self.step_rows[index + by]
+            first, second = (row.up, row.down) if by < 0 else (row.down, row.up)
+            (first if first.isEnabled() else second).setFocus()
+
+    def _remove_step(self, index: int) -> None:
+        sequence = self.controller.current
+        keyboard = self.focusWidget() is self.step_rows[index].trash
+        self.controller.set_steps(sequence, sequence.steps[:index] + sequence.steps[index + 1:])
+        if keyboard:
+            left = self.step_rows
+            (left[min(index, len(left) - 1)].trash if left else self.add_step).setFocus()
 
     def _list_changed(self, item, _previous) -> None:
         if item is not None:
@@ -622,10 +831,20 @@ class Window(QWidget):
         if self.controller.state is not State.IDLE:
             return  # um atalho pode ter começado algo com o menu aberto
         self.controller.new_profile()
+        self._show_profiles()
+        self._edit_name()
+
+    def _new_sequence(self) -> None:
+        if self.controller.state is not State.IDLE:
+            return
+        self.controller.new_sequence()
+        self._show_profiles()
+        self.add_step.setFocus()
+
+    def _show_profiles(self) -> None:
         self.pages.setCurrentIndex(0)
         self.tabs.button(0).setChecked(True)
         self.set_expanded(True)
-        self._edit_name()
 
     def _open_editor(self) -> None:
         self.controller.cancel_capture()
@@ -677,6 +896,20 @@ class Window(QWidget):
             self.controller.export_profile(profile, Path(path))
 
     # Janela
+
+    def event(self, event: QEvent) -> bool:
+        if (sys.platform == "win32" and event.type() in (QEvent.Type.Show, QEvent.Type.WinIdChange)
+                and QGuiApplication.platformName() == "windows"):
+            # A criação do QWidget ainda pode atualizar o ícone pelo plugin do Qt.
+            QTimer.singleShot(0, self, self._set_native_icons)
+        return super().event(event)
+
+    def _set_native_icons(self) -> None:
+        from encore.ui.app import _set_windows_window_icons
+
+        hwnd = self.effectiveWinId()
+        if hwnd:
+            _set_windows_window_icons(int(hwnd))
 
     def _apply_flags(self) -> None:
         flags = (Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint

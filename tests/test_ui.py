@@ -1,18 +1,23 @@
 import gc
 import os
 import re
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QDeadlineTimer, QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QDeadlineTimer, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QWidget
 
-from encore.model import Event, Playback, Profile, Settings
+from encore.model import Event, Playback, Profile, Settings, Step
+from encore.player import Player
+from encore.store import Store, forget_profile
 from encore.ui import style
+from encore.ui import app as ui_app
 from encore.ui.app import prepare
 from encore.ui.controller import Controller, State, format_hotkey
 from encore.ui.widgets import ConfirmDialog, format_time
@@ -27,6 +32,7 @@ class FakeStore:
         self.profiles = profiles
         self.settings = Settings()
         self.broken = []
+        self.settings_invalid = False
         self.saved = []
         self.deleted = []
         self.fail = False
@@ -45,7 +51,9 @@ class FakeStore:
             raise OSError("disco cheio")
         self.saved.append(p.id)
 
-    def delete_profile(self, id):
+    def delete_profile(self, id, profiles):
+        for profile in profiles:
+            forget_profile(profile, id)
         self.deleted.append(id)
 
     def import_profile(self, path):
@@ -132,8 +140,10 @@ class FakePlayer:
         self.playing = None
         self.calls = []
 
-    def play(self, events, playback, start_profile=None):
+    def play(self, events, playback, start_profile=None, steps=()):
         self.calls.append("play")
+        self.steps = steps
+        self.position = (0, 1)
         self.playing = events
         self.start_profile = start_profile
 
@@ -455,14 +465,21 @@ def test_garbage_collection_pauses_only_while_recording(control):
     assert gc.isenabled()
 
 
-def test_recording_stops_at_the_format_limit(control, monkeypatch):
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_recording_stops_at_the_format_limit(control, monkeypatch, save_fails):
     monkeypatch.setattr("encore.ui.controller.MAX_EVENTS", 2)
     record(control)
     control.recorder.events = CLICK + CLICK
+    control.store.fail = save_fails
     for event in CLICK:
         run_in_thread(control.hub.on_event, event)
     settle()
     assert control.state is State.IDLE and len(control.current.events) == 2
+    message, error = control.notices[-1]
+    assert "tamanho máximo" in message
+    assert ("O macro foi salvo" in message) is not save_fails
+    assert error is save_fails
+    control.store.fail = False
 
 
 @pytest.fixture
@@ -472,6 +489,85 @@ def window(control):
     window.activateWindow()
     yield window
     window.close()
+
+
+def test_application_and_window_have_icon(app, window):
+    sizes = [QSize(size, size) for size in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
+    for icon in (app.windowIcon(), window.windowIcon()):
+        assert not icon.isNull()
+        for size in sizes:
+            assert size in icon.availableSizes()
+            assert icon.pixmap(size, 1.0).size() == size
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Ícones nativos do Windows")
+def test_windows_native_icons_survive_always_on_top():
+    subprocess.run(
+        [sys.executable, "-c",
+         "import runpy, sys; runpy.run_path(sys.argv[1])['_check_windows_native_icons']()",
+         str(Path(__file__).resolve())],
+        env={**os.environ, "QT_QPA_PLATFORM": "windows"},
+        check=True, timeout=30,
+    )
+
+
+def _check_windows_native_icons():
+    from ctypes import c_ssize_t, windll, wintypes
+
+    app = QApplication([])
+    assert app.platformName() == "windows"
+    prepare(app)
+    controller = make_controller([profile(1, "Login")])
+    window = Window(controller)
+    send = windll.user32.SendMessageW
+    send.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    send.restype = c_ssize_t
+
+    def check_icons():
+        app.processEvents()
+        hwnd = int(window.winId())
+        assert send(hwnd, 0x007F, 1, 0), "ICON_BIG"
+        assert send(hwnd, 0x007F, 0, 0) or send(hwnd, 0x007F, 2, 0), "ICON_SMALL/ICON_SMALL2"
+        return hwnd
+
+    window.show()
+    hwnd = check_icons()
+    # Exige a reaplicação mesmo se a troca de flags reutilizar o HWND.
+    for kind in (0, 1):
+        send(hwnd, 0x0080, kind, 0)
+    checked = window.on_top.isChecked()
+    window.on_top.click()
+    assert controller.settings.always_on_top == (not checked)
+    check_icons()
+    window.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows AppUserModelID")
+def test_windows_app_id():
+    from ctypes import POINTER, byref, c_long, c_void_p, c_wchar_p, windll
+
+    ui_app._set_windows_app_id()
+    getter = windll.shell32.GetCurrentProcessExplicitAppUserModelID
+    getter.argtypes = [POINTER(c_wchar_p)]
+    getter.restype = c_long
+    free = windll.ole32.CoTaskMemFree
+    free.argtypes = [c_void_p]
+    free.restype = None
+    app_id = c_wchar_p()
+    result = getter(byref(app_id))
+    assert result == 0
+    try:
+        assert app_id.value == ui_app.APP_USER_MODEL_ID
+    finally:
+        free(app_id)
+
+
+def test_prepare_rejects_unreadable_icon(app, monkeypatch, tmp_path):
+    icon = tmp_path / "encore.ico"
+    icon.write_bytes(b"invalid icon")
+    monkeypatch.setattr(ui_app, "ICON_PATH", icon)
+    with pytest.raises(RuntimeError, match="encore.ico"):
+        prepare(app)
 
 
 def test_stop_by_mouse_drops_the_click_but_not_by_keyboard(window, control):
@@ -582,18 +678,29 @@ def test_emergency_while_saving_does_not_let_the_macro_start(control):
     assert control.state is State.PLAYING
 
 
-def test_emergency_during_play_call_still_stops(control):
+def test_emergency_during_play_call_sends_no_action(app):
+    sent = []
+    output = type("Output", (), {"send": sent.append})()
+    control = Controller(FakeStore([profile(1, "Login")]), FakeRecorder(), FakeHub,
+                         lambda progress, finish: Player(output, progress, finish))
+    control.start()
     play = control.player.play
 
-    def play_and_forget_the_stop(events, playback, start_profile):
+    def emergency_then_play(*args):
         control.hub.press("f10")
-        play(events, playback, start_profile)
+        play(*args)
+        control.player.wait(1)
 
-    control.player.play = play_and_forget_the_stop
+    control.player.play = emergency_then_play
     control.toggle_play()
-    assert control.player.calls == ["stop", "play", "stop"]
+    assert sent == []
     settle()
     assert control.state is State.IDLE
+    control.player.play = play
+    control.toggle_play()
+    control.player.wait(1)
+    assert sent
+    control.shutdown()
 
 
 @pytest.mark.parametrize("action", ["toggle_record", "delete_profile"])
@@ -845,10 +952,189 @@ def test_start_profile_uses_all_play_entry_points(window, control, shortcut):
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_start_profile_skips_empty_or_missing_reference(control, missing):
+def test_start_profile_blocks_empty_or_missing_reference(control, missing):
     intro = control.profiles[1]
     control.current.start_profile_id = "9" * 32 if missing else intro.id
     intro.events.clear()
     control.toggle_play()
-    assert control.player.start_profile is None
-    assert control.cycle == 1
+    assert control.player.calls == []
+    assert control.state is State.IDLE
+    assert "Ao iniciar" in control.notices[-1][0] and "Nada" in control.notices[-1][0]
+
+
+@pytest.fixture
+def sequence(control):
+    """Login 10 vezes, depois Pedidos 1 vez."""
+    login, orders = control.profiles
+    control.new_sequence()
+    control.set_steps(control.current, [Step(login.id, 10), Step(orders.id)])
+    return control.current
+
+
+def pick(window, button, position):
+    """Abre a lista pelo teclado e escolhe a opção de número `position`."""
+    texts = []
+
+    def choose():
+        menu = window.findChild(QMenu)
+        texts.extend(action.text() for action in menu.actions())
+        for _ in range(position):
+            QTest.keyClick(menu, Qt.Key.Key_Down)
+        QTest.keyClick(menu, Qt.Key.Key_Return)
+
+    QTimer.singleShot(25, choose)
+    QTest.keyClick(button, Qt.Key.Key_Space)
+    settle()
+    return texts
+
+
+def test_sequence_is_built_with_the_keyboard(window, control):
+    login, orders = control.profiles
+    window._new_sequence()
+    sequence = control.current
+    assert (sequence.name, sequence.steps) == ("Sequência 1", [])
+    assert window.focusWidget() is window.add_step
+    assert pick(window, window.add_step, 1) == ["Login", "Pedidos"]  # sem a própria sequência
+    pick(window, window.add_step, 1)
+    pick(window, window.step_rows[1].picker, 2)
+    window.step_rows[0].count.spin.setValue(10)
+    assert sequence.steps == [Step(login.id, 10), Step(orders.id)]
+
+    window.step_rows[0].down.setFocus()
+    QTest.keyClick(window.step_rows[0].down, Qt.Key.Key_Space)
+    assert sequence.steps == [Step(orders.id), Step(login.id, 10)]
+    assert window.focusWidget() is window.step_rows[1].up  # no fim, só dá para subir
+    window.step_rows[1].trash.setFocus()
+    QTest.keyClick(window.step_rows[1].trash, Qt.Key.Key_Space)
+    assert sequence.steps == [Step(orders.id)]
+    assert window.focusWidget() is window.step_rows[0].trash
+    control.save_pending()
+    assert sequence.id in control.store.saved
+
+
+def test_sequence_panel_hides_what_belongs_to_a_macro(window, control, sequence):
+    macro_only = (window.edit_button, window.speed, window.export_button)
+    assert all(not widget.isVisibleTo(window.panel_content) for widget in macro_only)
+    assert window.add_step.isVisibleTo(window.panel_content)
+    assert window.figure.text() == "0:01"
+    control.select(control.profiles[0].id)
+    assert all(widget.isVisibleTo(window.panel_content) for widget in macro_only)
+    assert not window.add_step.isVisibleTo(window.panel_content)
+    control.set_start_profile(sequence.id)
+    assert control.current.start_profile_id == ""
+
+
+def test_sequence_plays_its_steps_and_shows_where_it_is(window, control, sequence):
+    login, orders = control.profiles[:2]
+    control.set_start_profile(orders.id)
+    control.toggle_play()
+    assert control.player.steps == [(login, 10), (orders, 1)]
+    assert control.player.start_profile is orders
+    assert window.status.text() == "Iniciando"
+    control.player.position = (0, 3)
+    run_in_thread(control.player.on_progress, 2)
+    settle()
+    # Sem fonte, como no Windows offscreen, a barra corta o texto e a dica traz ele inteiro.
+    assert "Ciclo 2: Login" in (window.status.text(), window.status.toolTip()[4:-5])
+    assert window.figure.text() == "3 de 10"
+    login.name = "Farm da mina de diamante " * 2 + "completo"
+    window.refresh()
+    assert window.status.text() != f"Ciclo 2: {login.name}"
+    assert window.status.toolTip() == f"<qt>Ciclo 2: {login.name}</qt>"
+    control.set_steps(sequence, [])
+    assert len(sequence.steps) == 2  # nada muda enquanto toca
+
+
+def test_sequence_skips_empty_steps_and_refuses_to_play_nothing(window, control, sequence):
+    login, orders = control.profiles[:2]
+    login.events = []
+    control.changed.emit()
+    assert window.summary.text().endswith("1 sem macro")
+    control.toggle_play()
+    assert control.player.steps == [(orders, 1)]
+    control.toggle_play()
+    settle()
+    orders.events = []
+    control.toggle_play()
+    assert control.state is State.IDLE
+    assert "Nenhum perfil desta sequência tem macro" in control.notices[-1][0]
+    control.set_steps(sequence, [])
+    control.toggle_play()
+    assert control.state is State.IDLE
+    assert "não tem passos" in control.notices[-1][0]
+
+
+def test_deleting_a_used_profile_warns_and_removes_the_step(window, control, sequence):
+    login, orders = control.profiles[:2]
+    control.confirm = lambda *question: control.questions.append(question) or True
+    control.duplicate_profile()
+    copy = control.current
+    assert copy.steps == sequence.steps and copy.steps is not sequence.steps
+    control.delete_profile()
+    assert "Os perfis dela continuam" in control.questions[-1][1]
+    control.select(login.id)
+    control.delete_profile()
+    assert "Ele também sai de: Sequência 1." in control.questions[-1][1]
+    assert sequence.steps == [Step(orders.id)]
+    control.select(orders.id)
+    control.delete_profile()
+    assert control.current is sequence and sequence.steps == []
+    assert not window.add_step.isEnabled()
+
+
+def test_recording_with_a_sequence_selected_creates_a_profile(control, sequence):
+    control.recorder.events = CLICK
+    record(control)
+    assert control.shown_name == "Macro 1"
+    control.toggle_record()
+    assert not control.questions
+    assert (control.current.name, control.current.steps) == ("Macro 1", None)
+    assert len(sequence.steps) == 2 and not sequence.events
+    assert "Macro 1" in control.notices[-1][0]
+
+
+def test_invalid_emergency_hotkey_loads_default_and_warns(app, tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"stop_hotkey": "ctrl+tecla_inexistente"}', encoding="utf-8")
+    control = Controller(Store(tmp_path), FakeRecorder(), FakeHub, FakePlayer)
+    notices = []
+    control.notice.connect(lambda text, error: notices.append((text, error)))
+    control.start()
+    assert control.hub.emergency == Settings().stop_hotkey
+    assert notices and "voltaram ao padrão" in notices[-1][0] and notices[-1][1]
+    assert path.with_suffix(".json.bak").exists()
+    control.shutdown()
+
+
+def test_undo_recording_button_restores_previous_macro(window, control):
+    control.confirm = lambda *_: True
+    window.set_expanded(True)
+    original = control.current.events
+    assert window.undo_recording_button.isHidden()
+    record(control)
+    control.recorder.events = CLICK
+    control.toggle_record()
+    assert control.current.events == CLICK
+    assert not window.undo_recording_button.isHidden()
+    control.store.fail = True
+    window.undo_recording_button.click()
+    assert control.current.events == CLICK
+    assert not window.undo_recording_button.isHidden()
+    control.store.fail = False
+    window.undo_recording_button.click()
+    assert control.current.events is original
+    assert control.store.saved[-1] == control.current.id
+    assert window.undo_recording_button.isHidden()
+
+
+def test_undo_recording_expires_when_another_recording_starts(control):
+    record(control)
+    control.recorder.events = CLICK
+    control.toggle_record()
+    assert control.can_undo_recording
+    control.select(control.profiles[1].id)
+    record(control)
+    control.recorder.events = []
+    control.toggle_record()
+    control.select(control.profiles[0].id)
+    assert not control.can_undo_recording

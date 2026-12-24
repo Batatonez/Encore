@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from encore.model import Event, Profile, Settings, to_dict
+from encore.model import Event, Profile, Settings, Step, profile_from_dict, to_dict
 from encore.store import Store
 
 
@@ -32,9 +32,9 @@ def test_profiles_sorted_and_corrupt_files_preserved(tmp_path):
     assert store.broken == [bad]
     assert bad.read_bytes() == b"{"
 
-    store.delete_profile(zoo.id)
-    store.delete_profile(zoo.id)
-    acao.start_profile_id = ""
+    store.delete_profile(zoo.id, [acao, zoo])
+    store.delete_profile(zoo.id, [acao, zoo])
+    assert acao.start_profile_id == ""
     assert store.list_profiles() == [acao]
     assert store.broken == [bad]
 
@@ -46,7 +46,7 @@ def test_delete_rejects_path_traversal(tmp_path):
     path.write_text("intacto", encoding="utf-8")
     for id in ("../settings", "..\\settings", str(path.with_suffix(""))):
         with pytest.raises(ValueError, match="Identificador inválido"):
-            store.delete_profile(id)
+            store.delete_profile(id, [])
     assert path.read_text(encoding="utf-8") == "intacto"
 
 
@@ -219,3 +219,105 @@ def test_import_discards_start_reference_from_local_profile_file(tmp_path):
     assert json.loads(path.read_bytes())["start_profile_id"] == original.start_profile_id
     imported = store.import_profile(path)
     assert imported.start_profile_id == ""
+
+
+def test_sequence_survives_reopening_and_loses_deleted_steps(tmp_path):
+    store = Store(tmp_path)
+    farm, sell = (Profile(name, uuid4().hex) for name in ("Farm", "Vender"))
+    sequence = Profile("Tudo", uuid4().hex, steps=[Step(farm.id, 10), Step(sell.id)])
+    empty = Profile("Vazia", uuid4().hex, steps=[])
+    for profile in (farm, sell, sequence, empty):
+        store.save_profile(profile)
+    assert Store(tmp_path).list_profiles() == [farm, sequence, empty, sell]
+    # Versões anteriores recusam campos novos: o perfil comum não pode ganhar nenhum.
+    assert "steps" not in json.loads((store.profiles / f"{farm.id}.json").read_bytes())
+
+    store.delete_profile(farm.id, [farm, sell, sequence, empty])
+    assert sequence.steps == [Step(sell.id)]
+    assert Store(tmp_path).list_profiles() == [sequence, empty, sell]
+
+
+def test_sequence_file_cannot_be_imported(tmp_path):
+    store = Store(tmp_path)
+    sequence = Profile("Tudo", uuid4().hex, steps=[Step(uuid4().hex, 2)])
+    store.save_profile(sequence)
+    with pytest.raises(ValueError, match="sequência"):
+        store.import_profile(store.profiles / f"{sequence.id}.json")
+    assert store.list_profiles() == [sequence]
+
+
+@pytest.mark.parametrize("steps", [
+    None, {}, [1], [{"profile_id": "x", "count": 1}], [{"profile_id": "1" * 32}],
+    *([{"profile_id": "1" * 32, "count": count}] for count in (0, 10_000, True, 1.5))])
+def test_invalid_steps_are_rejected(steps):
+    data = to_dict(Profile("Tudo", uuid4().hex, steps=[]))
+    with pytest.raises(ValueError):
+        profile_from_dict({**data, "steps": steps})
+
+
+def test_delete_keeps_memory_in_sync_if_a_reference_write_fails(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    target = Profile("Alvo", uuid4().hex)
+    intro = Profile("Início", uuid4().hex, start_profile_id=target.id)
+    sequence = Profile("Sequência", uuid4().hex, steps=[Step(target.id)])
+    profiles = [target, intro, sequence]
+    for profile in profiles:
+        store.save_profile(profile)
+
+    write = store.save_profile
+
+    def save(profile):
+        if profile.id == sequence.id:
+            raise OSError("disco cheio")
+        write(profile)
+
+    def forbid_read(*args):
+        pytest.fail("A exclusão releu perfis do disco")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("encore.store._read_profile", forbid_read)
+        patch.setattr(store, "save_profile", save)
+        with pytest.raises(OSError, match="disco cheio"):
+            store.delete_profile(target.id, profiles)
+
+    assert intro.start_profile_id == ""
+    assert sequence.steps == [Step(target.id)]
+    assert store.list_profiles() == profiles
+    store.delete_profile(target.id, profiles)
+    assert store.list_profiles() == [intro, sequence]
+    assert sequence.steps == []
+
+
+def test_save_caches_only_last_saved_profiles_events(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    profile = Profile("A", uuid4().hex, events=[Event(0, "move")])
+    other = Profile("B", uuid4().hex, events=[Event(0, "move")])
+    store.save_profile(profile)
+    store.save_profile(other)
+    store = Store(tmp_path)
+
+    from encore.store import _encode_events
+
+    encoded = []
+
+    def track_encoding(events):
+        encoded.append(list(events))
+        return _encode_events(events)
+
+    monkeypatch.setattr("encore.store._encode_events", track_encoding)
+    profile, other = store.list_profiles()
+    assert encoded == []
+    profile.playback.count = 4
+    store.save_profile(profile)
+    assert encoded == [profile.events]
+    store.list_profiles()
+    profile.playback.count = 5
+    store.save_profile(profile)
+    assert encoded == [profile.events]
+    store.save_profile(other)
+    store.save_profile(profile)
+    assert encoded == [profile.events, other.events, profile.events]
+    profile.events[0] = Event(0, "move", x=5)
+    store.save_profile(profile)
+    assert len(encoded) == 4
+    assert Store(tmp_path).list_profiles() == [profile, other]

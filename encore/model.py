@@ -22,6 +22,8 @@ _KEY_NAMES = MODIFIER_KEYS.keys() | {
     "media_previous", "media_next", *(f"f{i}" for i in range(1, 25)),
 }
 
+MAX_STEP_COUNT = 9_999
+
 
 @dataclass(frozen=True)
 class Event:
@@ -44,6 +46,12 @@ class Playback:
     seconds: float = 60.0
 
 
+@dataclass(frozen=True)
+class Step:
+    profile_id: str
+    count: int = 1
+
+
 @dataclass
 class Profile:
     name: str
@@ -52,6 +60,7 @@ class Profile:
     playback: Playback = field(default_factory=Playback)
     events: list[Event] = field(default_factory=list)
     start_profile_id: str = ""
+    steps: list[Step] | None = None  # só a sequência tem: outros perfis no lugar do macro
 
 
 @dataclass
@@ -98,7 +107,13 @@ def _hotkey(value: Any, label: str) -> str:
         return value
     parts = value.split("+")
     mods = [part for part in parts[:-1] if part in ("ctrl", "alt", "shift")]
-    if (not parts[-1] or len(parts) != len(mods) + 1 or
+    key = parts[-1]
+    vk = key[3:] if key.startswith("vk:") else ""
+    valid_key = (key in _KEY_NAMES - MODIFIER_KEYS.keys()
+                 or (len(key) == 1 and key.isprintable() and ord(key) <= 255 and key == key.lower())
+                 or (re.fullmatch(r"[1-9][0-9]{0,2}|57357", vk)
+                     and (int(vk) <= 254 or vk == "57357")))
+    if (not valid_key or len(parts) != len(mods) + 1 or
             mods != [m for m in ("ctrl", "alt", "shift") if m in mods] or
             len(set(mods)) != len(mods) or any(not p for p in parts)):
         _fail(f"{label} inválido")
@@ -156,6 +171,19 @@ def _event(value: Any) -> Event:
     return Event(t, kind, x, y, button, d["pressed"], dx, dy, key)
 
 
+def _step(value: Any) -> Step:
+    d = _mapping(value)
+    if set(d) != {"profile_id", "count"}:
+        _fail("Passo inválido")
+    ident = _text(d["profile_id"], "Perfil do passo")
+    count = _int(d["count"], "Repetições do passo")
+    if re.fullmatch(r"[0-9a-fA-F]{32}", ident) is None:
+        _fail("Perfil do passo inválido")
+    if not 1 <= count <= MAX_STEP_COUNT:
+        _fail("Repetições do passo fora do limite")
+    return Step(ident, count)
+
+
 def to_dict(obj: Event | Playback | Profile | Settings) -> dict:
     if isinstance(obj, Event):
         return {"t": obj.t, "kind": obj.kind, "x": obj.x, "y": obj.y,
@@ -166,10 +194,13 @@ def to_dict(obj: Event | Playback | Profile | Settings) -> dict:
     if isinstance(obj, Settings):
         return asdict(obj)
     if isinstance(obj, Profile):
-        return {"format": "encore-profile", "version": 1, "name": obj.name.strip(),
+        data = {"format": "encore-profile", "version": 1, "name": obj.name.strip(),
                 "id": obj.id, "hotkey": obj.hotkey, "start_profile_id": obj.start_profile_id,
                 "playback": to_dict(obj.playback),
                 "events": [to_dict(e) for e in obj.events]}
+        if obj.steps is not None:  # sem isto no perfil comum, versões anteriores ainda o abrem
+            data["steps"] = [asdict(step) for step in obj.steps]
+        return data
     _fail("Tipo de dado inválido")
 
 
@@ -177,7 +208,7 @@ def profile_from_dict(value: Any) -> Profile:
     d = _mapping(value)
     if d.get("format") != "encore-profile" or type(d.get("version")) is not int or d["version"] != 1:
         _fail("Formato de perfil inválido")
-    if d.keys() - {"start_profile_id"} != {"format", "version", "name", "id", "hotkey", "playback", "events"}:
+    if d.keys() - {"start_profile_id", "steps"} != {"format", "version", "name", "id", "hotkey", "playback", "events"}:
         _fail("Perfil inválido")
     name = _text(d["name"], "Nome").strip()
     ident = _text(d["id"], "Identificador")
@@ -195,7 +226,12 @@ def profile_from_dict(value: Any) -> Profile:
     events = [_event(e) for e in evs]
     if any(events[i].t < events[i - 1].t for i in range(1, len(events))):
         _fail("Tempos fora de ordem")
-    return Profile(name, ident, hotkey, _playback(d["playback"]), events, start_id)
+    steps = None
+    if "steps" in d:
+        if type(d["steps"]) is not list or events:
+            _fail("Lista de passos inválida")
+        steps = [_step(step) for step in d["steps"]]
+    return Profile(name, ident, hotkey, _playback(d["playback"]), events, start_id, steps)
 
 
 def settings_from_dict(value: Any) -> Settings:
