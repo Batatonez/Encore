@@ -51,6 +51,7 @@ class Profile:
     hotkey: str = ""
     playback: Playback = field(default_factory=Playback)
     events: list[Event] = field(default_factory=list)
+    start_profile_id: str = ""
 
 
 @dataclass
@@ -163,7 +164,7 @@ def to_dict(obj: Event | Playback | Profile | Settings) -> dict:
         return asdict(obj)
     if isinstance(obj, Profile):
         return {"format": "encore-profile", "version": 1, "name": obj.name.strip(),
-                "id": obj.id, "hotkey": obj.hotkey,
+                "id": obj.id, "hotkey": obj.hotkey, "start_profile_id": obj.start_profile_id,
                 "playback": to_dict(obj.playback),
                 "events": [to_dict(e) for e in obj.events]}
     _fail("Tipo de dado inválido")
@@ -173,10 +174,13 @@ def profile_from_dict(value: Any) -> Profile:
     d = _mapping(value)
     if d.get("format") != "encore-profile" or type(d.get("version")) is not int or d["version"] != 1:
         _fail("Formato de perfil inválido")
-    if set(d) != {"format", "version", "name", "id", "hotkey", "playback", "events"}:
+    if d.keys() - {"start_profile_id"} != {"format", "version", "name", "id", "hotkey", "playback", "events"}:
         _fail("Perfil inválido")
     name = _text(d["name"], "Nome").strip()
     ident = _text(d["id"], "Identificador")
+    start_id = _text(d.get("start_profile_id", ""), "Perfil de início")
+    if start_id and (start_id == ident or re.fullmatch(r"[0-9a-fA-F]{32}", start_id) is None):
+        _fail("Perfil de início inválido")
     hotkey = _hotkey(d["hotkey"], "Atalho")
     evs = d["events"]
     if not 1 <= len(name) <= 60:
@@ -188,7 +192,7 @@ def profile_from_dict(value: Any) -> Profile:
     events = [_event(e) for e in evs]
     if any(events[i].t < events[i - 1].t for i in range(1, len(events))):
         _fail("Tempos fora de ordem")
-    return Profile(name, ident, hotkey, _playback(d["playback"]), events)
+    return Profile(name, ident, hotkey, _playback(d["playback"]), events, start_id)
 
 
 def settings_from_dict(value: Any) -> Settings:

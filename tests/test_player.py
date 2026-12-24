@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import encore.player as player_module
-from encore.model import Event, Playback
+from encore.model import Event, Playback, Profile
 from encore.player import Player
 
 
@@ -297,3 +297,73 @@ def test_ready_waits_once_and_is_bounded_and_cancelable(monkeypatch):
             start = 0.03 if outcome == "ready" else 2
             assert sent == pytest.approx([start, start + 0.01])
             assert checks[-1] <= sent[0]
+
+
+def test_start_profile_runs_once_at_its_own_speed_before_three_cycles(monkeypatch):
+
+    now = 100.0
+    sent = []
+    cycles = []
+
+    def wait_until(deadline):
+        nonlocal now
+        now = max(now, deadline)
+        return False
+
+    monkeypatch.setattr(player_module, "time", SimpleNamespace(perf_counter=lambda: now))
+    player = Player(SimpleNamespace(send=lambda event: sent.append((now, event))), cycles.append)
+    monkeypatch.setattr(player, "_wait_until", wait_until)
+    intro = Profile("Início", "1" * 32, playback=Playback(mode="forever", speed=2),
+                    events=[KEY, Event(2, "wait")], start_profile_id="2" * 32)
+    move = Event(1, "move")
+    player.play([move], Playback(count=3), intro)
+    player.wait(1)
+    assert sent == [(100, KEY), (101, replace(KEY, pressed=False)),
+                    (102, move), (103, move), (104, move)]
+    assert cycles == [1, 2, 3]
+
+
+def test_time_limit_starts_after_start_profile(monkeypatch):
+
+    now = 100.0
+    sent = []
+
+    def wait_until(deadline):
+        nonlocal now
+        now = max(now, deadline)
+        return False
+
+    monkeypatch.setattr(player_module, "time", SimpleNamespace(perf_counter=lambda: now))
+    player = Player(SimpleNamespace(send=lambda event: sent.append((now, event))))
+    monkeypatch.setattr(player, "_wait_until", wait_until)
+    intro = Profile("Início", "1" * 32, playback=Playback(mode="time", seconds=1),
+                    events=[Event(5, "wait")])
+    move = Event(1, "move")
+    player.play([move, Event(3, "move")], Playback(mode="time", seconds=2), intro)
+    player.wait(1)
+    assert sent == [(106, move)]
+    assert now == 107
+
+
+@pytest.mark.parametrize("failure", [None, BUTTON])
+def test_start_profile_stop_or_error_releases_controls_and_skips_main(failure):
+
+    output = Output(fail_on=failure)
+    cycles, finished = [], []
+    player = Player(output, cycles.append, finished.append)
+    intro = Profile("Início", "1" * 32, events=[KEY, BUTTON, Event(3600, "wait")])
+    player.play([Event(0, "move")], Playback(), intro)
+    try:
+        assert output.pressed.wait(1)
+    finally:
+        player.stop()
+        player.wait(1)
+    assert output.events == [KEY, BUTTON, replace(BUTTON, pressed=False),
+                             replace(KEY, pressed=False)]
+    assert not output.held
+    assert not cycles
+    assert len(finished) == 1
+    if failure:
+        assert isinstance(finished[0], OSError)
+    else:
+        assert finished[0] is None

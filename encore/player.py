@@ -4,7 +4,7 @@ import time
 from dataclasses import replace
 from threading import TIMEOUT_MAX, Event as Signal, Lock, Thread, current_thread
 
-from .model import Event, Playback
+from .model import Event, Playback, Profile
 
 
 class Player:
@@ -22,14 +22,17 @@ class Player:
         with self._lock:
             return self._thread is not None and self._thread.is_alive()
 
-    def play(self, events, playback: Playback) -> None:
+    def play(self, events, playback: Playback, start_profile: Profile | None = None) -> None:
         while True:
             with self._lock:
                 thread = self._thread
                 if thread is None or not thread.is_alive():
                     self._cancel.clear()
+                    intro = tuple(start_profile.events) if start_profile else ()
+                    intro_speed = start_profile.playback.speed if start_profile else 1.0
                     self._thread = Thread(
-                        target=self._run, args=(tuple(events), replace(playback)), daemon=True
+                        target=self._run, args=(tuple(events), replace(playback), intro, intro_speed),
+                        daemon=True,
                     )
                     self._thread.start()
                     return
@@ -57,7 +60,8 @@ class Player:
             delay = deadline - time.perf_counter()
         return self._cancel.is_set()
 
-    def _run(self, events: tuple[Event, ...], playback: Playback) -> None:
+    def _run(self, events: tuple[Event, ...], playback: Playback,
+             intro: tuple[Event, ...], intro_speed: float) -> None:
         error = None
         try:
             if events:
@@ -66,7 +70,10 @@ class Player:
                     while not self._cancel.is_set() and time.perf_counter() < deadline:
                         if self._ready() or self._wait_until(min(time.perf_counter() + 0.01, deadline)):
                             break
-                self._repeat(events, playback)
+                if intro and not self._cancel.is_set():
+                    self._play_cycle(intro, intro_speed, time.perf_counter(), float("inf"))
+                if not self._cancel.is_set():
+                    self._repeat(events, playback)
         except Exception as exc:
             error = exc
         finally:

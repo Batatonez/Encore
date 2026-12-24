@@ -6,7 +6,7 @@ from PySide6.QtCore import QEasingCurve, QRect, QStandardPaths, Qt, QTimer, QVar
 from PySide6.QtGui import QFont, QGuiApplication
 from PySide6.QtWidgets import (
     QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel, QLayout, QListWidget, QListWidgetItem,
-    QMenu, QPushButton, QScrollArea, QStackedWidget, QStyle, QVBoxLayout, QWidget,
+    QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
 from encore.ui import style
@@ -18,7 +18,7 @@ from encore.ui.widgets import (
 
 WIDTH = 560
 BAR_HEIGHT = 60
-PANEL_HEIGHT = 408
+PANEL_HEIGHT = 484
 FILE_FILTER = "Perfil do Encore (*.json)"
 SPEEDS = [("0,5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("5x", 5.0), ("10x", 10.0)]
 MODES = [("Quantidade", "count"), ("Tempo", "time"), ("Sem parar", "forever")]
@@ -107,7 +107,7 @@ class Window(QWidget):
         self.selector.setProperty("kind", "selector")
         self.selector.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.selector.setFixedWidth(172)
-        self.selector.clicked.connect(self._open_menu)
+        self.selector.clicked.connect(lambda: self._open_menu())
         inside = QHBoxLayout(self.selector)
         inside.setContentsMargins(12, 0, 8, 0)
         inside.setSpacing(4)
@@ -121,6 +121,7 @@ class Window(QWidget):
 
         self.status = label(role="muted", size=12)
         self.figure = label(size=18)
+        self.figure.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         readout = QVBoxLayout()
         readout.setSpacing(0)
         readout.addStretch()
@@ -288,6 +289,22 @@ class Window(QWidget):
             row.addStretch()
             self.amount.addWidget(holder)
 
+        self.start_selector = QPushButton()
+        self.start_selector.setProperty("kind", "selector")
+        self.start_selector.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.start_selector.setAccessibleDescription("Roda uma vez antes de repetir")
+        self.start_selector.clicked.connect(lambda: self._open_menu(start=True))
+        inside = QHBoxLayout(self.start_selector)
+        inside.setContentsMargins(12, 0, 8, 0)
+        inside.setSpacing(4)
+        self.start_name = label(role="secondary")
+        self.start_arrow = arrow = QLabel()
+        arrow.setPixmap(style.pixmap("down", style.MUTED, 16))
+        for item in (self.start_name, arrow):
+            item.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        inside.addWidget(self.start_name, 1)
+        inside.addWidget(arrow)
+
         self.profile_hotkey = self._hotkey_field("profile", "Atalho do perfil")
         self.clear_hotkey = IconButton("close", "Limpar atalho")
         self.clear_hotkey.clicked.connect(lambda: self._clear_hotkey())
@@ -303,17 +320,23 @@ class Window(QWidget):
         right.setSpacing(0)
         right.addLayout(header)
         right.addWidget(self.summary)
-        right.addSpacing(20)
+        right.addSpacing(16)
         right.addWidget(label("Velocidade", "secondary"))
         right.addSpacing(8)
         right.addLayout(speed_row)
-        right.addSpacing(20)
+        right.addSpacing(16)
         right.addWidget(label("Repetir", "secondary"))
         right.addSpacing(8)
         right.addWidget(self.mode)
         right.addSpacing(8)
         right.addWidget(self.amount)
-        right.addSpacing(20)
+        right.addSpacing(16)
+        right.addWidget(label("Ao iniciar", "secondary"))
+        right.addSpacing(8)
+        right.addWidget(self.start_selector)
+        right.addSpacing(4)
+        right.addWidget(label("Roda uma vez antes de repetir", "muted", size=12))
+        right.addSpacing(16)
         right.addWidget(label("Atalho para repetir este perfil", "secondary"))
         right.addSpacing(8)
         right.addLayout(hotkey_row)
@@ -395,6 +418,9 @@ class Window(QWidget):
             # Sem foco nos botões: Espaço digitado no macro não pode apertar Parar.
             self.setFocus()
         self.pages.setEnabled(idle)
+        self.start_selector.setEnabled(idle)
+        self.start_arrow.setPixmap(style.pixmap(
+            "down", style.MUTED if idle else style.DISABLED, 16))
         self.selector.setEnabled(idle)
         self.selector_arrow.setVisible(idle)
         self.record_button.setEnabled(not playing)
@@ -443,6 +469,8 @@ class Window(QWidget):
             status, figure, color = "Gravando em", str(c.count_left), style.RED_TEXT
         elif c.state is State.RECORDING:
             status, figure, color = "Gravando", format_time(c.elapsed, tenths=True), style.RED_TEXT
+        elif c.state is State.PLAYING and c.cycle == 0:
+            status, figure, color, size = "Iniciando", c.starting_name, style.ACCENT, 12
         elif c.state is State.PLAYING:
             playback = c.current.playback
             status, figure, color = "Repetindo", f"Ciclo {c.cycle}", style.ACCENT
@@ -456,8 +484,11 @@ class Window(QWidget):
         if len(figure) > 11:
             size = 12
         self.status.setText(status)
-        self.figure.setText(figure)
         self.figure.setFont(style.font(size))
+        initiating = status == "Iniciando"
+        self.figure.setText(self.figure.fontMetrics().elidedText(
+            figure, Qt.TextElideMode.ElideRight, self.figure.width()) if initiating else figure)
+        self.figure.setToolTip(tip(figure) if initiating else "")
         self.figure.setStyleSheet(f"color: {color};")
 
     def _refresh_list(self) -> None:
@@ -502,6 +533,12 @@ class Window(QWidget):
         self.seconds.set_value(seconds)
         key = format_hotkey(c.settings.play_hotkey)
         self.forever_hint.setText(f"Até você apertar {key}" if key else "Até você apertar Parar")
+        name = next((other.name for other in c.profiles
+                     if other is not profile and other.id == profile.start_profile_id), "Nada")
+        self.start_name.setText(self.start_name.fontMetrics().elidedText(
+            name, Qt.TextElideMode.ElideRight, 230))
+        self.start_selector.setAccessibleName(f"Ao iniciar: {name}")
+        self.start_selector.setToolTip(tip(name))
         self.profile_hotkey.show_state(format_hotkey(profile.hotkey), c.capturing == "profile")
         self.clear_hotkey.setVisible(bool(profile.hotkey))
 
@@ -530,25 +567,36 @@ class Window(QWidget):
 
     # Ações
 
-    def _open_menu(self) -> None:
+    def _open_menu(self, start: bool = False) -> None:
         c = self.controller
         menu = QMenu(self)
         menu.setWindowFlags(menu.windowFlags() | Qt.WindowType.FramelessWindowHint
                             | Qt.WindowType.NoDropShadowWindowHint)
         menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         menu.setFont(style.font())
-        menu.setMinimumWidth(self.selector.width())
+        selector = self.start_selector if start else self.selector
+        menu.setMinimumWidth(selector.width())
+        if start:
+            nothing = menu.addAction("Nada")
+            nothing.setCheckable(True)
+            nothing.setChecked(not any(p is not c.current and p.id == c.current.start_profile_id
+                                       for p in c.profiles))
+            nothing.triggered.connect(lambda: c.set_start_profile(""))
         for profile in c.profiles:
+            if start and profile is c.current:
+                continue
             # Depois do tab, o Qt alinha o texto à direita como atalho.
             name = profile.name.replace("\t", " ").replace("&", "&&")
-            action = menu.addAction(f"{name}\t{format_hotkey(profile.hotkey)}")
+            action = menu.addAction(name if start else f"{name}\t{format_hotkey(profile.hotkey)}")
             action.setCheckable(True)
-            action.setChecked(profile is c.current)
-            action.triggered.connect(lambda _=False, id=profile.id: c.select(id))
-        if c.profiles:
-            menu.addSeparator()
-        menu.addAction("Novo perfil").triggered.connect(lambda: self._new_profile())
-        menu.exec(self.selector.mapToGlobal(self.selector.rect().bottomLeft()))
+            action.setChecked(profile.id == c.current.start_profile_id if start else profile is c.current)
+            select = c.set_start_profile if start else c.select
+            action.triggered.connect(lambda _=False, id=profile.id: select(id))
+        if not start:
+            if c.profiles:
+                menu.addSeparator()
+            menu.addAction("Novo perfil").triggered.connect(lambda: self._new_profile())
+        menu.exec(selector.mapToGlobal(selector.rect().bottomLeft()))
         menu.deleteLater()
 
     def _list_changed(self, item, _previous) -> None:
