@@ -11,7 +11,6 @@ from uuid import uuid4
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from encore.model import Event, Playback, Profile, Step
-from encore.store import forget_profile
 
 MAX_EVENTS = 1_000_000  # limite do formato, ver encore/model.py
 
@@ -98,6 +97,7 @@ class Controller(QObject):
         self._cycle_queued = False
         self._asking = False
         self._target: Profile | None = None
+        self._recording_undo: tuple[Profile, list[Event]] | None = None
         self._recording_since = 0.0
         self._hub_ok = False
         # Emergências apertadas (só a thread do hub soma) e tratadas (só a da interface).
@@ -130,11 +130,14 @@ class Controller(QObject):
 
         self.hub = make_hub(self._hub_event, self._hub_hotkey)
         self.player = make_player(self._player_progress, self._play_finished.emit)
+        self.player._stop_pending = lambda: self._stop_pending
 
     # Início e fim
 
     def start(self) -> None:
         problems = self._fix_hotkeys()
+        if self.store.settings_invalid:
+            problems.append("As configurações eram inválidas. Os atalhos e as opções voltaram ao padrão")
         broken = [path.name for path in self.store.broken]
         if broken:
             count = "1 perfil não pôde ser lido" if len(broken) == 1 else (
@@ -215,6 +218,7 @@ class Controller(QObject):
         self._close_check.stop()
         self.hub.stop()
         self.save_pending()
+        self._recording_undo = None
         self._closed = True
 
     def shutdown(self) -> None:
@@ -374,7 +378,8 @@ class Controller(QObject):
             profile = self.current
             if profile and profile.events and not self._ask(
                     "Gravar por cima?",
-                    f"O macro atual de {profile.name} será substituído pela nova gravação.",
+                    f"O macro atual de {profile.name} será substituído. "
+                    "Você pode desfazer em Perfis até começar outra gravação ou fechar o Encore.",
                     "Gravar por cima"):
                 return
             # A pergunta deixa os atalhos vivos: algo pode ter mudado enquanto isso.
@@ -410,6 +415,7 @@ class Controller(QObject):
         self.changed.emit()
 
     def _begin_recording(self) -> None:
+        self._recording_undo = None
         # Cada coleta completa percorreria tudo que já foi gravado e atrasaria o hook.
         gc.disable()
         self.hub.start_motion()
@@ -420,8 +426,18 @@ class Controller(QObject):
 
     def _on_limit(self) -> None:
         if self.state is State.RECORDING:
+            target = self._target
+            previous = target.events
             self._finish_recording(drop_last_click=False)
-            self.notice.emit("A gravação chegou ao tamanho máximo e parou. O macro foi salvo", False)
+            saved = target.events is not previous and target.id not in self._unsaved
+            message = "A gravação chegou ao tamanho máximo e parou."
+            if saved:
+                self.notice.emit(f"{message} O macro foi salvo", False)
+            elif target.id in self._unsaved:
+                self.notice.emit(f"{message} Não foi possível salvar o macro. "
+                                 "Verifique o espaço em disco", True)
+            else:
+                self.notice.emit(message, False)
 
     def _finish_recording(self, drop_last_click: bool) -> None:
         self.hub.stop_motion()
@@ -430,6 +446,8 @@ class Controller(QObject):
         target, self._target = self._target, None
         self.state = State.IDLE
         if events:
+            if target.events:
+                self._recording_undo = (target, target.events)
             target.events = events
             sequence = self.current if self.current and self.current.steps is not None else None
             if target in self.profiles:
@@ -444,6 +462,26 @@ class Controller(QObject):
         else:
             kept = ". O macro anterior continua salvo" if target.events else ""
             self.notice.emit(f"Nada foi gravado{kept}", False)
+        self.changed.emit()
+
+    @property
+    def can_undo_recording(self) -> bool:
+        return (self.state is State.IDLE and self._recording_undo is not None
+                and self._recording_undo[0] is self.current)
+
+    def undo_recording(self) -> None:
+        if not self.can_undo_recording:
+            return
+        profile, events = self._recording_undo
+        try:
+            self.store.save_profile(replace(profile, events=events))
+        except (OSError, ValueError):
+            self.notice.emit("Não foi possível desfazer a gravação. Verifique o espaço em disco", True)
+            return
+        profile.events = events
+        self._unsaved.pop(profile.id, None)
+        self._recording_undo = None
+        self.notice.emit("O macro anterior foi restaurado", False)
         self.changed.emit()
 
     # Repetir
@@ -466,13 +504,18 @@ class Controller(QObject):
         elif self.current.steps is None and not self.current.events:
             self.notice.emit("Este perfil ainda não tem macro. Grave um primeiro", False)
         else:
+            intro = next((p for p in self.macros if p.id == self.current.start_profile_id
+                          and p is not self.current and p.events), None)
+            if self.current.start_profile_id and intro is None:
+                self.notice.emit("O perfil de “Ao iniciar” está indisponível ou vazio. "
+                                 "Grave esse perfil ou escolha outro em “Ao iniciar”, incluindo “Nada”.",
+                                 True)
+                return
             self.cancel_capture()
             self.about_to_play.emit()
             self.save_pending()
             if self._stop_pending:
                 return
-            intro = next((p for p in self.profiles if p.id == self.current.start_profile_id
-                          and p is not self.current and p.events), None)
             self.starting_name = intro.name if intro else ""
             self.cycle = 0 if intro else 1
             self.playing_steps = self.playable_steps(self.current)
@@ -483,8 +526,6 @@ class Controller(QObject):
             except Exception as error:
                 self._on_finished(error)
                 return
-            if self._stop_pending:
-                self.player.stop()  # play() apaga uma parada pedida logo antes dele
             self.changed.emit()
 
     def _on_cycle(self) -> None:
@@ -599,13 +640,15 @@ class Controller(QObject):
             self.notice.emit("O perfil não foi excluído porque estava em uso", False)
             return
         try:
-            self.store.delete_profile(profile.id)
+            self.store.delete_profile(profile.id, self.profiles)
         except (OSError, ValueError):
-            self.notice.emit("Não foi possível excluir o perfil. Verifique a permissão da pasta", True)
+            self.notice.emit("Não foi possível concluir a exclusão. Verifique o espaço em disco "
+                             "e a permissão da pasta", True)
+            self.changed.emit()
             return
         self._unsaved.pop(profile.id, None)
-        for other in self.profiles:
-            forget_profile(other, profile.id)
+        if self._recording_undo and self._recording_undo[0] is profile:
+            self._recording_undo = None
         index = self.profiles.index(profile)
         self.profiles.remove(profile)
         near = self.profiles[min(index, len(self.profiles) - 1)].id if self.profiles else ""

@@ -311,6 +311,14 @@ class Window(QWidget):
         self.edit_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.edit_button.setAccessibleDescription("Ver, apagar e mudar o tempo do que o macro faz")
         self.edit_button.clicked.connect(lambda: self._open_editor())
+        self.undo_recording_button = QPushButton("Desfazer gravação")
+        self.undo_recording_button.setFont(style.font())
+        self.undo_recording_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.undo_recording_button.clicked.connect(c.undo_recording)
+        edit_row = QHBoxLayout()
+        edit_row.addWidget(self.edit_button)
+        edit_row.addWidget(self.undo_recording_button)
+        edit_row.addStretch()
 
         self.speed_presets = Segmented(SPEEDS, "Velocidade")
         self.speed_presets.chosen.connect(lambda value: c.set_playback(speed=value))
@@ -325,7 +333,7 @@ class Window(QWidget):
         macro = QVBoxLayout(self.macro_part)
         macro.setContentsMargins(0, 0, 0, 0)
         macro.setSpacing(0)
-        macro.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignLeft)
+        macro.addLayout(edit_row)
         macro.addSpacing(16)
         macro.addWidget(label("Velocidade", "secondary"))
         macro.addSpacing(8)
@@ -611,6 +619,7 @@ class Window(QWidget):
         self.hotkey_title.setText(
             f"Atalho para repetir {'esta sequência' if sequence else 'este perfil'}")
         self.edit_button.setEnabled(bool(profile.events))
+        self.undo_recording_button.setVisible(c.can_undo_recording)
         if sequence:
             self._refresh_steps(profile)
         elif profile.events:
