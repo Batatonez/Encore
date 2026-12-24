@@ -19,6 +19,20 @@ jobs:
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m pytest
       - run: pyinstaller encore.spec
+      - name: Report executable size
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          from PyInstaller.archive.readers import CArchiveReader
+
+          exe = Path("dist/Encore.exe")
+          print(f"{exe.name}: {exe.stat().st_size / 1_000_000:.2f} MB")
+          print("Top 25 archive entries by stored size (bytes):")
+          entries = CArchiveReader(str(exe)).toc.items()
+          for name, entry in sorted(entries, key=lambda item: item[1][1], reverse=True)[:25]:
+              print(f"{entry[1]:>10,d}  {name}")
+          '@ | python -
       - name: Capture app screen
         shell: pwsh
         run: |
