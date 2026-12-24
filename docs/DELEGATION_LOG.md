@@ -50,3 +50,5 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 | 2026-12-24 | Editor de ações | 3 | Opus | refeito uma vez (4 achados da revisão) |
 | 2026-12-24 | Revisão do editor | 3 | `gpt-6.2-sol` | ok, 4 achados |
 | 2026-12-24 | Atraso acumulado nos cliques | 3 | `gpt-6.2-sol` | ok |
+| 2026-12-24 | Auditoria de gravação e repetição | 4 | `gpt-6.3-astra` | ok, 37 achados |
+| 2026-12-24 | Ícone, versão e nome do exe | 2 | `gpt-6.2-sol`, corte do `gpt-6-luna` | em teste no Windows |
