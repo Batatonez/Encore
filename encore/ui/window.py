@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QMenu, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QStyle, QVBoxLayout, QWidget,
 )
 
+from encore import __version__
 from encore.ui import style
 from encore.ui.controller import Controller, State, duration, format_hotkey
 from encore.ui.editor import Editor
@@ -53,6 +54,7 @@ class Window(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._apply_flags()
+        self.setWindowIcon(QGuiApplication.windowIcon())
 
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
@@ -408,6 +410,7 @@ class Window(QWidget):
             row.addWidget(control)
             column.addWidget(holder)
         column.addStretch()
+        column.addWidget(label(f"Encore {__version__}", "muted", 12))
         return _scrolling(page)
 
     def _hotkey_field(self, target: str, name: str) -> HotkeyField:

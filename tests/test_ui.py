@@ -1,18 +1,20 @@
 import gc
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QDeadlineTimer, QPoint, QRect, Qt, QTimer
+from PySide6.QtCore import QDeadlineTimer, QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QMenu, QWidget
 
 from encore.model import Event, Playback, Profile, Settings
 from encore.ui import style
+from encore.ui import app as ui_app
 from encore.ui.app import prepare
 from encore.ui.controller import Controller, State, format_hotkey
 from encore.ui.widgets import ConfirmDialog, format_time
@@ -472,6 +474,43 @@ def window(control):
     window.activateWindow()
     yield window
     window.close()
+
+
+def test_application_and_window_have_icon(app, window):
+    sizes = [QSize(size, size) for size in (16, 20, 24, 32, 40, 48, 64, 128, 256)]
+    for icon in (app.windowIcon(), window.windowIcon()):
+        assert not icon.isNull()
+        for size in sizes:
+            assert size in icon.availableSizes()
+            assert icon.pixmap(size, 1.0).size() == size
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows AppUserModelID")
+def test_windows_app_id():
+    from ctypes import POINTER, byref, c_long, c_void_p, c_wchar_p, windll
+
+    ui_app._set_windows_app_id()
+    getter = windll.shell32.GetCurrentProcessExplicitAppUserModelID
+    getter.argtypes = [POINTER(c_wchar_p)]
+    getter.restype = c_long
+    free = windll.ole32.CoTaskMemFree
+    free.argtypes = [c_void_p]
+    free.restype = None
+    app_id = c_wchar_p()
+    result = getter(byref(app_id))
+    assert result == 0
+    try:
+        assert app_id.value == ui_app.APP_USER_MODEL_ID
+    finally:
+        free(app_id)
+
+
+def test_prepare_rejects_unreadable_icon(app, monkeypatch, tmp_path):
+    icon = tmp_path / "encore.ico"
+    icon.write_bytes(b"invalid icon")
+    monkeypatch.setattr(ui_app, "ICON_PATH", icon)
+    with pytest.raises(RuntimeError, match="encore.ico"):
+        prepare(app)
 
 
 def test_stop_by_mouse_drops_the_click_but_not_by_keyboard(window, control):
