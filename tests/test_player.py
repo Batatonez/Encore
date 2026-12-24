@@ -710,3 +710,14 @@ def test_sequence_forever_repeats_until_stopped(monkeypatch):
     clock.player.play([], Playback(mode="forever"), None, [part(tap("f"), count=2), part(tap("v"))])
     clock.player.wait(5)
     assert pressed_keys(clock.sent) == "ffv" * 3
+
+
+def test_sequence_copies_each_profile_once(monkeypatch):
+    clock = FakeTime(monkeypatch)
+    seen = []
+    monkeypatch.setattr(clock.player, "_play_cycle", lambda events, *_: seen.append(events))
+    farm, sell = part(tap("f")), part(tap("v"))
+    clock.player.play([], Playback(), None, [farm, sell, farm])
+    clock.player.wait(5)
+    assert [events[0].key for events in seen] == ["f", "v", "f"]
+    assert seen[0] is seen[2]

@@ -34,7 +34,9 @@ class Player:
     def play(self, events, playback: Playback, start_profile: Profile | None = None,
              steps: Sequence[tuple[Profile, int]] = ()) -> None:
         """`steps` são os perfis de uma sequência e quantas vezes tocar cada um, no lugar de `events`."""
-        parts = ([(tuple(profile.events), profile.playback.speed, count) for profile, count in steps]
+        profiles = {id(profile): profile for profile, _ in steps}
+        copies = {key: tuple(profile.events) for key, profile in profiles.items()}  # uma por perfil
+        parts = ([(copies[id(profile)], profile.playback.speed, count) for profile, count in steps]
                  or [(tuple(events), playback.speed, 1)])
         while True:
             with self._lock:

@@ -928,7 +928,13 @@ def test_sequence_plays_its_steps_and_shows_where_it_is(window, control, sequenc
     control.player.position = (0, 3)
     run_in_thread(control.player.on_progress, 2)
     settle()
-    assert (window.status.text(), window.figure.text()) == ("Ciclo 2: Login", "3 de 10")
+    # Sem fonte, como no Windows offscreen, a barra corta o texto e a dica traz ele inteiro.
+    assert "Ciclo 2: Login" in (window.status.text(), window.status.toolTip()[4:-5])
+    assert window.figure.text() == "3 de 10"
+    login.name = "Farm da mina de diamante " * 2 + "completo"
+    window.refresh()
+    assert window.status.text() != f"Ciclo 2: {login.name}"
+    assert window.status.toolTip() == f"<qt>Ciclo 2: {login.name}</qt>"
     control.set_steps(sequence, [])
     assert len(sequence.steps) == 2  # nada muda enquanto toca
 
