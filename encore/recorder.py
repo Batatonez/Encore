@@ -32,6 +32,9 @@ class Recorder:
         self._last: tuple[int, int] | None = None
         self._anchor: tuple[int, int] | None = None  # onde o jogo prende o cursor
         self._anchored_at = 0.0
+        self._held = False  # preso pelo ClipCursor
+        self._moved_at = 0.0
+        self._turning = False  # o último movimento já fechado foi giro
 
     @property
     def active(self) -> bool:
@@ -64,17 +67,24 @@ class Recorder:
             if event.kind == "move":
                 # dx e dy dizem quanto este movimento tirou o cursor de onde ele estava.
                 cursor = (event.x - event.dx, event.y - event.dy)
+                self._moved_at = now
                 if self._raw:
                     self._track(cursor, now)
                 self._last = (event.x, event.y)
                 event = Event(now, "move", x=event.x, y=event.y)
             elif event.kind == "relative":
                 self._raw = True
+                self._moved_at = now
+                self._held = event.pressed
                 if event.pressed:  # ClipCursor em área mínima
                     self._pin((event.x, event.y), now)
                 event = Event(now, "relative", dx=event.dx, dy=event.dy)
             else:
                 event = replace(event, t=now)
+                if self._anchor is not None and event.kind != "key":
+                    self._observe((event.x, event.y), now)
+                if now - self._moved_at > 2 * _FOLLOW_SECONDS:
+                    self._close()
             self._tail.append((event, cursor))
             return len(self._events) + len(self._tail)
 
@@ -82,8 +92,10 @@ class Recorder:
         """Compara onde o cursor está com onde o último movimento o deixou."""
         jumped = self._last is not None and cursor != self._last
         if self._anchor is not None:
-            if jumped or cursor == self._anchor:
+            if jumped:
                 self._pin(cursor, now)
+            elif cursor == self._anchor:
+                self._anchored_at = now  # movimento menor que um pixel: não prova nada
             elif now - self._anchored_at > _FOLLOW_SECONDS:
                 self._unpin()
             return
@@ -107,6 +119,15 @@ class Recorder:
         self._anchor = cursor
         self._anchored_at = now
 
+    def _observe(self, cursor: tuple[int, int], now: float) -> None:
+        """Clique e rolagem também mostram onde o cursor está."""
+        if cursor == self._anchor:
+            self._pin(cursor, now)
+        elif cursor != self._last and not self._held:
+            # Foi levado para outro lugar sem o mouse andar: o jogo soltou o cursor.
+            self._settle(len(self._tail), locked=True)
+            self._anchor = None
+
     def _onset(self, index: int, began: float) -> int:
         """Inclui a amostra bruta que chegou logo antes do hook do mesmo movimento."""
         first = index
@@ -123,13 +144,24 @@ class Recorder:
         # Quem solta o cursor é uma tecla ou um botão: o que veio antes ainda é giro.
         cut = 0
         for index, (event, _) in enumerate(self._tail):
-            if event.kind == "move" and event.t - self._anchored_at > _FRAME_SECONDS:
+            if event.kind == "move" and event.t - self._anchored_at > _FRAME_SECONDS or (
+                    event.kind == "button" and event.pressed):
                 break  # já estava solto antes de qualquer tecla
             if event.kind in ("key", "button"):
-                cut = index
+                cut = index + 1
                 break
         self._settle(cut, locked=True)
         self._anchor = None
+
+    def _close(self) -> None:
+        """Fecha o trecho sem esperar o próximo movimento."""
+        # Na dúvida, um clique fora do ponto preso vale como cursor solto.
+        if self._anchor is not None and not self._held and any(
+                event.kind == "move" and event.t - self._anchored_at > _FRAME_SECONDS
+                or event.kind in ("button", "scroll") and (event.x, event.y) != self._anchor
+                for event, _ in self._tail):
+            self._unpin()
+        self._settle(len(self._tail), locked=self._anchor is not None)
 
     def _settle(self, count: int, locked: bool) -> None:
         """Fecha o começo do trecho, ficando com um só dos dois registros do movimento."""
@@ -137,6 +169,12 @@ class Recorder:
         for event, _ in self._tail[:count]:
             if event.kind == dropped:
                 continue
+            if event.kind in ("move", "relative"):
+                self._turning = event.kind == "relative"
+            elif self._turning and not locked and event.kind in ("button", "scroll"):
+                # Solto depois do giro: leva o cursor ao lugar gravado do clique.
+                self._events.append(Event(event.t, "move", x=event.x, y=event.y))
+                self._turning = False
             last = self._events[-1] if self._events else None
             if (event.kind == "relative" and last is not None and last.kind == "relative"
                     and event.t - last.t < _GROUP_SECONDS):
@@ -148,11 +186,7 @@ class Recorder:
     def stop(self, drop_last_click: bool = False) -> list[Event]:
         with self._lock:
             self._active = False
-            if self._anchor is not None and any(
-                    event.kind == "move" and event.t - self._anchored_at > _FRAME_SECONDS
-                    for event, _ in self._tail):
-                self._unpin()  # não deu tempo de confirmar, mas o cursor já acompanhava
-            self._settle(len(self._tail), locked=self._anchor is not None)
+            self._close()
             events, self._events = self._events, []
             held, self._pressed = self._pressed, set()
             stopped = self._clock() - self._started if events and not drop_last_click else 0
@@ -181,8 +215,5 @@ class Recorder:
         events[index + 1:] = reversed(tail)
 
         if events and not drop_last_click:
-            mouse = next((e for e in reversed(events) if e.kind in ("move", "button", "scroll")), None)
-            motion = next((e.kind for e in reversed(events) if e.kind in ("move", "relative")), "")
-            events.append(Event(stopped, "wait") if mouse is None or motion == "relative" else
-                          Event(stopped, "move", x=mouse.x, y=mouse.y))
+            events.append(Event(stopped, "wait"))
         return events

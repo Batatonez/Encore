@@ -168,7 +168,7 @@ class _RawMouse:
 
     def stop(self):
         _raw32.PostThreadMessageW(self._thread.native_id, 0x0012, 0, 0)  # WM_QUIT
-        self._thread.join()
+        self._thread.join(2)
 
     def _run(self):
         window = None
@@ -183,15 +183,21 @@ class _RawMouse:
                 message = wintypes.MSG()
                 while _raw32.GetMessageW(byref(message), None, 0, 0) > 0:
                     self._handle(message)
-                # O WM_QUIT passa na frente do que ainda estava na fila.
+                # O WM_QUIT passa na frente do que ainda estava na fila. Sem o registro,
+                # nada novo chega e a drenagem tem fim.
+                self._unregister()
                 while _raw32.PeekMessageW(byref(message), window, 0x00FF, 0x00FF, 1):
                     self._handle(message)
         finally:
             if self._registered:
-                _raw32.RegisterRawInputDevices(byref(_RawDevice(1, 2, 1, None)), 1, sizeof(_RawDevice))
+                self._unregister()
             if window:
                 _raw32.DestroyWindow(window)
             self._ready.set()
+
+    def _unregister(self):
+        self._registered = False
+        _raw32.RegisterRawInputDevices(byref(_RawDevice(1, 2, 1, None)), 1, sizeof(_RawDevice))
 
     def _handle(self, message):
         if message.message == 0x00FF:  # WM_INPUT

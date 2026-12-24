@@ -118,6 +118,7 @@ def test_locked_turn_is_recorded_and_replayed_exactly(game, recording, monkeypat
     expected = [sum(dx for dx, _ in steps), sum(dy for _, dy in steps)]
     assert game.settled_total() == expected
     game.ask("free")
+    recorder.feed(Event(0, "key", key="shift_l", pressed=True))  # a tecla que solta
     free_steps = [(1, 0), (0, 1), (2, 1)] * 40
     inject(free_steps)
     events = finish(hub, recorder)
@@ -126,7 +127,7 @@ def test_locked_turn_is_recorded_and_replayed_exactly(game, recording, monkeypat
     assert [sum(e.dx for e in turns), sum(e.dy for e in turns)] == expected
     last = events.index(turns[-1])
     assert {e.kind for e in events[:last + 1]} == {"relative", "button"}
-    assert len(events) - last - 1 >= 100 and {e.kind for e in events[last + 1:]} == {"move"}
+    assert len(events) - last - 1 >= 100 and {e.kind for e in events[last + 1:]} == {"key", "move", "wait"}
 
     locked = events[:last + 1]
     for speed in (0.5, 1, 10):
@@ -156,7 +157,7 @@ def test_free_cursor_and_screen_border_stay_absolute(recording):
         inject([(-40, 0)] * 60)  # empurra contra a borda esquerda
         inject([(3, 1)] * 20)
         events = finish(hub, recorder)
-        assert {event.kind for event in events} == {"move"}
+        assert {event.kind for event in events} == {"move", "wait"}
         assert len(events) >= 150
     finally:
         output.send(Event(0, "move", x=original[0], y=original[1]))

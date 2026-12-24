@@ -397,3 +397,17 @@ def test_relative_turn_is_exact_and_marks_clicks_until_cursor_is_free(speed):
     marks = [relative for event, relative in cycle if event.kind in ("button", "scroll")]
     assert marks == [False, False, True, True, True, False, True]
     assert not any(relative for event, relative in cycle if event.kind in ("move", "relative", "key"))
+
+
+def test_click_after_turn_has_settled_goes_to_recorded_position():
+    marks = []
+
+    class RelativeOutput:
+        def send(self, event, relative=False):
+            marks.append(relative)
+
+    player = Player(RelativeOutput())
+    player.play([Event(0, "relative", dx=1), Event(0.02, "button", x=5, button="left", pressed=True),
+                 Event(0.08, "button", x=5, button="left")], Playback())
+    player.wait(5)
+    assert marks == [False, True, False]
