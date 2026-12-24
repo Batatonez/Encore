@@ -49,3 +49,4 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 | 2026-12-24 | Reduzir o exe (41 para 26 MB) | 2 | `gpt-6.2-sol` | ok |
 | 2026-12-24 | Editor de ações | 3 | Opus | refeito uma vez (4 achados da revisão) |
 | 2026-12-24 | Revisão do editor | 3 | `gpt-6.2-sol` | ok, 4 achados |
+| 2026-12-24 | Atraso acumulado nos cliques | 3 | `gpt-6.2-sol` | ok |
