@@ -400,7 +400,7 @@ class Window(QWidget):
         self.record_button.setEnabled(not playing)
         self.play_button.setEnabled(not (recording or waiting))
         if recording or waiting:
-            self.record_button.show_icon("stop", "#ffffff")
+            self.record_button.show_icon("stop", style.ACCENT)
         else:
             self.record_button.show_icon("record", style.RED)
         self.play_button.show_icon("stop" if playing else "play",
@@ -450,6 +450,7 @@ class Window(QWidget):
                 figure = f"{c.cycle} de {playback.count}"
         elif c.current and c.current.events:
             status, figure = "Pronto", format_time(duration(c.current))
+            color = style.SECONDARY  # o número só acende quando algo está rodando
         else:
             status, figure, color, size = "Pronto", "Sem macro", style.SECONDARY, 15
         if len(figure) > 11:
@@ -506,7 +507,7 @@ class Window(QWidget):
 
     def show_notice(self, text: str, error: bool) -> None:
         self.notice_icon.setPixmap(style.pixmap("alert" if error else "info",
-                                                style.RED_TEXT if error else style.SECONDARY))
+                                                style.ACCENT if error else style.SECONDARY))
         self.notice_text.setText(text)
         self.notice_bar.show()
         self._fit_panel()

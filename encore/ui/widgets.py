@@ -162,7 +162,7 @@ class Switch(QAbstractButton):
         else:
             track, knob = style.LINE, style.DISABLED
         if self.hasFocus():
-            painter.setPen(QPen(QColor(style.TEXT), 1.5))
+            painter.setPen(QPen(QColor(style.MUTED if on else style.ACCENT), 2))
         else:
             painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(track))
@@ -273,7 +273,8 @@ class ProfileDelegate(QStyledItemDelegate):
         painter.drawText(text, align | Qt.AlignmentFlag.AlignRight, time)
         text.setRight(text.right() - painter.fontMetrics().horizontalAdvance(time) - 12)
         painter.setFont(style.font())
-        painter.setPen(QColor(style.TEXT if enabled else style.DISABLED))
+        color = style.TEXT if selected else style.SECONDARY
+        painter.setPen(QColor(color if enabled else style.DISABLED))
         name = painter.fontMetrics().elidedText(
             index.data(), Qt.TextElideMode.ElideRight, text.width())
         painter.drawText(text, align | Qt.AlignmentFlag.AlignLeft, name)

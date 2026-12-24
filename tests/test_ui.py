@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
 from encore.model import Event, Playback, Profile, Settings
+from encore.ui import style
 from encore.ui.app import prepare
 from encore.ui.controller import Controller, State, format_hotkey
 from encore.ui.widgets import ConfirmDialog, format_time
@@ -719,6 +721,27 @@ def test_import_is_refused_while_playing(control):
     control.toggle_play()
     control.import_profile(Path("x.json"))
     assert control.hub.running and "antes de importar" in control.notices[-1][0]
+
+
+def test_palette_is_neutral_and_readable():
+    def luminance(color):
+        parts = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        parts = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in parts]
+        return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+
+    def contrast(a, b):
+        low, high = sorted((luminance(a), luminance(b)))
+        return (high + 0.05) / (low + 0.05)
+
+    colors = {k: v for k, v in vars(style).items() if isinstance(v, str) and v.startswith("#")}
+    for name, color in colors.items():
+        assert name.startswith("RED") or color[1:3] == color[3:5] == color[5:7], name
+    for text in (style.TEXT, style.SECONDARY, style.MUTED):
+        for surface in (style.BG, style.RAISED, style.HOVER):
+            assert contrast(text, surface) >= 4.5
+    assert contrast(style.RED_TEXT, style.BG) >= 4.5
+    assert contrast(style.ACCENT, style.RED_FILL) >= 4.5
+    assert set(re.findall("#[0-9a-f]{6}", style.QSS)) <= set(colors.values())
 
 
 def test_formatting():
