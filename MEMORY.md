@@ -19,3 +19,5 @@ Entradas curtas e datadas (AAAA-MM-DD), a mais recente no fim. Atualize quando u
 - 2026-12-23: usuário aprovou começar a v1 em Python + PySide6 para Windows com a lista proposta.
 - 2026-12-23: usuário decidiu que o Encore é portable (um exe só), sem instalador.
 - 2026-12-23: usuário pediu logo nova para o app e o exe. Três modelos criam 4 cada, o `gpt-6.3-astra` julga sem saber o autor e o usuário escolhe entre as 5 melhores.
+- 2026-12-24: usuário não gostou das 5 logos nem da paleta grafite, âmbar e vermelho. Recebeu 5 identidades novas (Cobrinha, Fliperama, Arara, Sapo, Bloco) para escolher.
+- 2026-12-24: teste do usuário no Blox Fruits (Roblox): o clique só fazia efeito uns 4 s depois. Hipótese: o jogo só processa o clique quando o mouse se mexe. Correção: 1 px e volta em cada clique. Falta o usuário confirmar no jogo.

@@ -30,3 +30,8 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 | 2026-12-23 | Revisão da interface | 3 | `gpt-6.2-sol` | ok, 11 achados |
 | 2026-12-23 | Correções do motor e da captura | 3 | `gpt-6.2-sol` | ok, 2 ajustes pelo `gpt-6-luna` |
 | 2026-12-23 | Correções da interface | 3 | Opus | ok, 1 ajuste pelo `gpt-6-luna` |
+| 2026-12-24 | 12 logos (4 por modelo) | 2 | Opus, Sonnet, `gpt-6.2-sol` | recusadas pelo usuário |
+| 2026-12-24 | Julgar as 12 logos | 2 | `gpt-6.3-astra` | ok |
+| 2026-12-24 | 5 identidades novas (paleta e logo) | 2 | Opus | aguardando escolha |
+| 2026-12-24 | Medir atraso da repetição no Windows | 2 | `gpt-6-luna` | ok, player não atrasa |
+| 2026-12-24 | Clique em jogos (Roblox) | 3 | `gpt-6.2-sol` | refeito (movimento após a soltura) |
