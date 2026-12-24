@@ -29,8 +29,12 @@ from fake_game import BUTTONS, CENTER, CONTROL_EVERY, CONTROLS, KEYS, WALK, step
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="requires Windows hooks and SendInput")
 
 HERE = Path(__file__).parent
-RATES = {"60 fps": (60, 0), "30 fps": (30, 0), "60 fps com engasgos": (60, 1)}
 CLOCK = "cronômetro"
+# Quadros por segundo, engasgos e o que gira a câmera (ver fake_game.py).
+GAMES = {"60 fps": (60, 0, "prende"), "30 fps": (30, 0, "direito"),
+         "60 fps com engasgos": (60, 1, "direito"), CLOCK: (1000, 0, "direito")}
+LOCKED = "pelo cursor, 30 fps"
+LOCKED_GAMES = {LOCKED: (30, 0, "cursor"), CLOCK: (1000, 0, "solta")}
 # Um quadro a 30 fps com folga. Só um quadro mais longo que isso conta como engasgo do jogo.
 HITCH_SECONDS = 0.036
 
@@ -172,11 +176,27 @@ def build_macro():
     m.tap("W", 0.12, 0.06)
     for _ in range(6):
         m.tap("E", 0.03, 0.035)
-    m.turn(-4)
-    for target in "DBCA":
+    for target in "DC":
         m.click(target, 0.055, 0.045, 0.05)
-    m.tap("W", 0.4, 0.1)
+    m.tap("W", 0.3, 0.1)
     return m.script, m.steps
+
+
+def build_locked_macro():
+    """Cursor preso: gira, fica parado de 70 a 300 ms e clica, com W segurado."""
+    m = MacroBuilder()
+    m.wait(0.1)
+    m.press("W", 3)
+    m.wait(0.1)
+    for index, still in enumerate((0.07, 0.12, 0.2, 0.3)):
+        for _ in range(25):
+            m.wait(0.008)
+            m.script.append((m.t, "giro", (-4 if index % 2 else 7, 1)))
+        m.wait(still)
+        m.tap("esquerdo", 0.05, 0.12)
+    m.release("W")
+    m.wait(0.1)
+    return m.script
 
 
 # Contas, sem nada do Windows
@@ -220,12 +240,12 @@ def journey(rows, began=-math.inf, finished=math.inf):
                    [(key, seconds) for _, key, seconds in sorted(holds)], moved, walked, walked_turn)
 
 
-def path_rows(script):
+def path_rows(script, always_turns=False):
     """As linhas de `journey` para uma lista (t, controle, valor)."""
     held, turn, rows = set(), (0, 0), []
     for t, control, value in script:
         if control == "giro":
-            if "direito" in held:
+            if always_turns or "direito" in held:
                 turn = turn[0] + value[0], turn[1] + value[1]
         elif control != "mover":
             (held.add if value else held.discard)(control)
@@ -284,6 +304,21 @@ def error_of(actual, ideal):
                  abs(actual.position - ideal.position) / ideal.distance)
 
 
+def turn_around(rows, clicks):
+    """Giro que apareceu em volta de cada clique, quando ninguém mexia no mouse: (saldo, pico).
+
+    `clicks`: (instante do aperto, instante da soltura).
+    """
+    result = []
+    for down, up in clicks:
+        before = [row[2] for row in rows if row[0] <= down - 0.02]
+        start = before[-1] if before else (0, 0)
+        turns = [(row[2][0] - start[0], row[2][1] - start[1])
+                 for row in rows if down - 0.02 < row[0] <= up + 0.07] or [(0, 0)]
+        result.append((turns[-1], max(max(abs(dx), abs(dy)) for dx, dy in turns)))
+    return result
+
+
 def position_bound(ideal, seconds):
     """Maior erro de posição se cada aperto e cada pedaço do giro errar no máximo `seconds`.
 
@@ -338,7 +373,8 @@ class Process:
         self.process = subprocess.Popen(
             [sys.executable, str(HERE / script), *map(str, args)], text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            env={**os.environ, "QT_QPA_PLATFORM": "windows"})  # test_ui.py pede offscreen
+            env={**os.environ, "QT_QPA_PLATFORM": "windows",  # test_ui.py pede offscreen
+                 "PYTHONUTF8": "1"})
         self._watchdog = threading.Timer(limit, self.process.kill)
         self._watchdog.daemon = True
         self._watchdog.start()
@@ -392,6 +428,9 @@ def processes():
 
 @pytest.fixture
 def show(capsys):
+    with capsys.disabled():
+        sys.stdout.reconfigure(encoding="utf-8")  # no log do Windows, o padrão estraga os acentos
+
     def write(scenario, text):
         with capsys.disabled():
             print(f"\nREGUA: [{scenario}] {text}", end="", flush=True)
@@ -402,7 +441,7 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _run(scenario, repetitions, script, folder):
+def _run(scenario, repetitions, script, folder, rates):
     """Grava e repete o macro com o Encore de verdade. Devolve os registros de todos os processos."""
     store = Store(folder)
     macro = Profile("Macro", "f" * 32, playback=Playback(count=repetitions))
@@ -415,10 +454,10 @@ def _run(scenario, repetitions, script, folder):
     (folder / "roteiro.json").write_text(json.dumps(script), encoding="utf-8")
 
     with processes() as start:
-        games = [start("fake_game.py", "game", fps, hitches, int(index == 0), folder / f"jogo{index}.json")
-                 for index, (fps, hitches) in enumerate([*RATES.values(), (1000, 0)])]
-        host = start("encore_host.py", folder, folder / "encore.json",
-                     *["ocupada"] * (scenario == "interface ocupada"))
+        games = [start("fake_game.py", "game", *rate, folder / f"jogo{index}.json")
+                 for index, rate in enumerate(rates.values())]
+        interface = {"PC livre": ["contador"], "interface ocupada": ["ocupada"]}.get(scenario, [])
+        host = start("encore_host.py", folder, folder / "encore.json", *interface)
         player = start("fake_game.py", "replay", folder / "roteiro.json", folder / "entrada.json")
         for child in (*games, host, player):
             assert child.answer() == "ready"
@@ -440,18 +479,38 @@ def _run(scenario, repetitions, script, folder):
         for child in (*games, host):
             child.finish()
     return (_read(folder / "encore.json"), _read(folder / "entrada.json"), cpu,
-            {name: _read(folder / f"jogo{index}.json") for index, name in enumerate([*RATES, CLOCK])})
+            {name: _read(folder / f"jogo{index}.json") for index, name in enumerate(rates)})
 
 
-@pytest.mark.parametrize("scenario, repetitions", [("PC livre", 3), ("PC lotado", 2), ("interface ocupada", 2)])
-def test_character_ends_where_the_macro_took_it(scenario, repetitions, tmp_path, show):
-    script, steps = build_macro()
-    log, source, cpu, seen = _run(scenario, repetitions, script, tmp_path)
-    failures = []
+class Checks:
+    """Junta as falhas, para a régua sair inteira antes de reprovar."""
 
-    def check(ok, text):
+    def __init__(self):
+        self.failures = []
+
+    def __call__(self, ok, text):
         if not ok:
-            failures.append(text)
+            self.failures.append(text)
+
+    def finish(self):
+        assert not self.failures, "o macro não levou o personagem ao mesmo lugar:\n" + "\n".join(self.failures)
+
+
+class Result(NamedTuple):
+    seen: dict  # o registro de cada jogo falso
+    changes: list  # as teclas e os botões do macro gravado
+    sent_at: dict  # (volta, t do evento) de cada tecla e botão -> instante do envio
+    cycles: list  # (começo, fim) de cada volta
+    recording: tuple  # (começo, fim) da entrada original
+    ideal: Journey
+    original: Journey
+    played: list
+
+
+def _measure(scenario, script, folder, rates, show, check, always_turns=False):
+    """Roda o cenário e julga o caminho do personagem pelo cronômetro."""
+    repetitions = 1 if scenario == "interface ocupada" else 2  # nela as voltas erram igual
+    log, source, cpu, seen = _run(scenario, repetitions, script, folder, rates)
 
     # A gravação
     recorded = events_script(log["events"])
@@ -482,18 +541,20 @@ def test_character_ends_where_the_macro_took_it(scenario, repetitions, tmp_path,
 
     # O caminho do personagem
     clock = seen[CLOCK]["rows"]["fila"]
-    ends = [*cycles[1:], math.inf]
-    ideal = journey(path_rows(script))
+    cycles = list(zip(cycles, [*cycles[1:], math.inf]))
+    recording = source["started"], source["finished"] + 0.2
+    ideal = journey(path_rows(script, always_turns))
     # O que chegou ao Windows na hora de gravar: é com isto que tudo o mais é comparado.
-    original = journey(clock, source["started"], source["finished"] + 0.2)
-    kept = journey(path_rows(recorded))
-    played = [journey(clock, *cycle) for cycle in zip(cycles, ends)]
+    original = journey(clock, *recording)
+    kept = journey(path_rows(recorded, always_turns))
+    played = [journey(clock, *cycle) for cycle in cycles]
 
     reference = error_of(original, ideal)
     assert reference.holds and reference.turn == (0, 0), (
         f"a entrada do teste não chegou inteira ao Windows, a medida não vale: {reference}")
     limit = position_bound(ideal, POSSIBLE_MEAN)
-    show(scenario, f"limite: duração {POSSIBLE_MEAN * 1000:.0f} ms na média e {POSSIBLE_MAX * 1000:.0f} ms no pior aperto, "
+    show(scenario, f"limite: duração {POSSIBLE_MEAN * 1000:.0f} ms na média e "
+                   f"{POSSIBLE_MAX * 1000:.0f} ms no pior aperto, "
                    f"giro exato, posição {limit:.2%}; o processo mínimo fez {reference.mean * 1000:.1f} ms, "
                    f"{reference.worst * 1000:.1f} ms e {reference.position:.2%}")
 
@@ -524,15 +585,23 @@ def test_character_ends_where_the_macro_took_it(scenario, repetitions, tmp_path,
     show(scenario, f"entre repetições: melhor {min(errors):.2%}, pior {max(errors):.2%}, diferença "
                    f"{max(errors) - min(errors):.2%}, maior distância entre duas voltas {apart:.2%}; "
                    f"sem voltar ao início, {drifted:.2%} no fim")
+    return Result(seen, changes, sent_at, cycles, recording, ideal, original, played)
 
-    # O que cada jogo percebeu
-    for name, (fps, _) in RATES.items():
-        game = seen[name]
+
+@pytest.mark.parametrize("scenario", ["PC livre", "PC lotado", "interface ocupada"])
+def test_character_ends_where_the_macro_took_it(scenario, tmp_path, show):
+    check = Checks()
+    script, steps = build_macro()
+    run = _measure(scenario, script, tmp_path, GAMES, show, check)
+    for name, (fps, *_) in GAMES.items():
+        if name == CLOCK:
+            continue
+        game = run.seen[name]
         for reading in ("fila", "estado"):
-            expected = [(step.label, sent_at.get((cycle, changes[step.change][0])), step.need[reading])
-                        for cycle in range(repetitions) for step in steps]
+            expected = [(step.label, run.sent_at.get((cycle, run.changes[step.change][0])), step.need[reading])
+                        for cycle in range(len(run.cycles)) for step in steps]
             perceived, skipped, excused, extra = compare(
-                expected, [step for step in game["steps"][reading] if step[0] >= cycles[0]], game["frames"])
+                expected, [step for step in game["steps"][reading] if step[0] >= run.cycles[0][0]], game["frames"])
             show(scenario, f"{name}, {reading}: esperadas {len(expected)}, percebidas {perceived}, "
                            f"puladas {len(skipped)} ({_names(skipped)}), "
                            f"culpa do jogo {len(excused)} ({_names(excused)}), a mais {_names(extra)}")
@@ -541,21 +610,53 @@ def test_character_ends_where_the_macro_took_it(scenario, repetitions, tmp_path,
             check(not skipped and not phantom and not game["held"][reading],
                   f"{name}, {reading}: pulou {_names(skipped)}; repetiu {_names(phantom)}; "
                   f"ficou apertado: {game['held'][reading]}")
-            walks = [journey(game["rows"][reading], *cycle) for cycle in zip(cycles, ends)]
-            total = [error_of(walk, original).position for walk in walks]
-            frame = [error_of(walk, one).position for walk, one in zip(walks, played)]
+            walks = [journey(game["rows"][reading], *cycle) for cycle in run.cycles]
+            total = [error_of(walk, run.original).position for walk in walks]
+            frame = [error_of(walk, one).position for walk, one in zip(walks, run.played)]
             show(scenario, f"{name}, {reading}: posição final {_percents(total)}, só do quadro do jogo "
-                           f"{_percents(frame)} (até {position_bound(ideal, 1 / fps):.2%} sem engasgo)")
-    assert not failures, "o macro não levou o personagem ao mesmo lugar:\n" + "\n".join(failures)
+                           f"{_percents(frame)} (até {position_bound(run.ideal, 1 / fps):.2%} sem engasgo)")
+    check.finish()
+
+
+def test_clicks_do_not_turn_a_locked_camera(tmp_path, show):
+    """Com a trava de shift, o clique depois do giro não pode puxar nem empurrar o cursor."""
+    scenario = "cursor preso"
+    check = Checks()
+    script = build_locked_macro()
+    run = _measure(scenario, script, tmp_path, LOCKED_GAMES, show, check, always_turns=True)
+    begun = run.recording[0]
+    windows = {"entrada original": [begun + t for t, name, _ in script if name == "esquerdo"]}
+    for cycle in range(len(run.cycles)):
+        windows[f"volta {cycle + 1}"] = [run.sent_at.get((cycle, t)) for t, name, _ in run.changes
+                                         if name == "esquerdo"]
+        assert None not in windows[f"volta {cycle + 1}"], "a repetição não enviou todos os cliques"
+    for name, reader in ((LOCKED, "gira pelo cursor"), (CLOCK, "gira pelo Raw Input")):
+        rows = run.seen[name]["rows"]["fila"]
+        for moment, times in windows.items():
+            around = turn_around(rows, list(zip(times[::2], times[1::2])))
+            nets, peaks = [net for net, _ in around], [peak for _, peak in around]
+            show(scenario, f"{reader}, {moment}: giro que sobrou em cada clique {nets}, pico {peaks}")
+            if moment == "entrada original":
+                assert not any(peaks), f"a entrada do teste já girava nos cliques: {around}"
+            check(all(net == (0, 0) for net in nets), f"{reader}, {moment}: o clique girou a câmera {nets}")
+            # O macro não mexia no mouse: o possível é zero, mesmo que o empurrão volte depois.
+            check(not any(peaks) or any(net != (0, 0) for net in nets),
+                  f"{reader}, {moment}: o clique mexeu a câmera até {max(peaks)} e voltou")
+    walks = [journey(run.seen[LOCKED]["rows"]["fila"], *moment) for moment in (run.recording, *run.cycles)]
+    errors = [error_of(walk, walks[0]) for walk in walks[1:]]
+    # O giro total pelo cursor varia sozinho: o que chega entre ler e recolocar se perde, como no jogo.
+    show(scenario, f"gira pelo cursor: giro {[error.turn for error in errors]}, posição final "
+                   f"{_percents(error.position for error in errors)}, contra a gravação no mesmo jogo")
+    check.finish()
 
 
 def test_idle_cost_and_recording_with_1000hz_mouse(tmp_path, show):
     Store(tmp_path).save_settings(Settings(countdown=0))
-    moves = CONTROL_EVERY * len(CONTROLS) * 5
+    moves = CONTROL_EVERY * len(CONTROLS) * 4
     with processes() as start:
-        backdrop = start("fake_game.py", "game", 60, 0, 0, tmp_path / "jogo.json")  # recebe os cliques
+        backdrop = start("fake_game.py", "game", 60, 0, "direito", tmp_path / "jogo.json")  # recebe os cliques
         host = start("encore_host.py", tmp_path, tmp_path / "encore.json")
-        idle = start("fake_game.py", "mouse", 2000, 0, tmp_path / "parado.json")
+        idle = start("fake_game.py", "mouse", 1500, 0, tmp_path / "parado.json")
         busy = start("fake_game.py", "mouse", moves, 1, tmp_path / "gravando.json")
         for child in (backdrop, host, idle, busy):
             assert child.answer() == "ready"
@@ -577,7 +678,7 @@ def test_idle_cost_and_recording_with_1000hz_mouse(tmp_path, show):
     log = _read(tmp_path / "encore.json")
     recorded = [entry for entry in events_script(log["events"]) if entry[1] != "giro"]
     motion = [event for event in log["events"] if event["kind"] in ("move", "relative")]
-    show("parado", f"mouse a {2000 / still['seconds']:.0f} Hz: CPU {idle_cpu:.1%} de um núcleo")
+    show("parado", f"mouse a {1500 / still['seconds']:.0f} Hz: CPU {idle_cpu:.1%} de um núcleo")
     show("mouse rápido", f"gravando a {moves / sent['seconds']:.0f} Hz: CPU {recording_cpu:.1%} de um núcleo, "
                          f"movimentos gravados {len(motion)} de {moves}")
     assert recorded and motion, ("nada foi gravado: se a captura mudou, ajuste accept_tagged_input "

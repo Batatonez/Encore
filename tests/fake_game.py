@@ -2,9 +2,13 @@
 
 O jogo lê a entrada uma vez por quadro, dos dois jeitos que os jogos usam: a fila de Raw Input e
 o estado das teclas. Um clique só vale no botão que já estava sob o cursor no quadro anterior,
-WASD anda e o botão direito segurado prende o cursor e gira a câmera.
+WASD anda. CAMERA diz o que gira a câmera:
+    direito  o Raw Input, enquanto o botão direito está segurado
+    prende   o mesmo, e o jogo prende o cursor enquanto isso (só um jogo pode)
+    cursor   trava de shift: o cursor volta ao centro a cada quadro e gira pelo quanto saiu dele
+    solta    sempre, e só pelo Raw Input
 
-    fake_game.py game FPS ENGASGA PRENDE SAIDA.json    comandos: quit
+    fake_game.py game FPS ENGASGA CAMERA SAIDA.json    comandos: quit
     fake_game.py mouse MOVIMENTOS CONTROLES SAIDA.json comandos: go
     fake_game.py replay ROTEIRO.json SAIDA.json        comandos: go
     fake_game.py burn
@@ -47,7 +51,8 @@ def step_label(control, pressed, target):
 class Perception:
     """O que o jogo entendeu, em cada jeito de ler."""
 
-    def __init__(self):
+    def __init__(self, always_turns=False):
+        self._always_turns = always_turns
         self.steps = {"fila": [], "estado": []}  # (instante, rótulo)
         # (instante, teclas de andar apertadas, soma do giro), só quando muda.
         self.rows = {"fila": [], "estado": []}
@@ -62,7 +67,7 @@ class Perception:
         for control, value in changes:
             if control != "giro":
                 self._change("fila", now, control, value, self._hover)
-            elif "direito" in self.held["fila"]:
+            elif self._always_turns or "direito" in self.held["fila"]:
                 self._turn = (self._turn[0] + value[0], self._turn[1] + value[1])
         for control in sorted(down ^ self.held["estado"]):
             self._change("estado", now, control, control in down,
@@ -111,7 +116,7 @@ def _raise_priority():
     kernel32.SetThreadPriority(-2, 15)  # TIME_CRITICAL
 
 
-def game(fps, hitches, locks, output):
+def game(fps, hitches, camera, output):
     from ctypes import wintypes as w
 
     class Device(ctypes.Structure):
@@ -162,7 +167,7 @@ def game(fps, hitches, locks, output):
     devices = (Device * 2)(Device(1, 2, 0x100, window), Device(1, 6, 0x100, window))
     assert user32.RegisterRawInputDevices(devices, 2, ctypes.sizeof(Device)), "sem Raw Input"
 
-    seen = Perception()
+    seen = Perception(always_turns=camera in ("cursor", "solta"))
     commands = _commands()
     chance = random.Random(30)
     message, cursor = w.MSG(), w.POINT()
@@ -182,7 +187,7 @@ def game(fps, hitches, locks, output):
                     pass
                 elif packet.header.type == 0:
                     mouse = packet.data.mouse
-                    if not mouse.flags & 1 and (mouse.dx or mouse.dy):
+                    if camera != "cursor" and not mouse.flags & 1 and (mouse.dx or mouse.dy):
                         changes.append(("giro", (mouse.dx, mouse.dy)))
                     for bit, change in ((1, ("esquerdo", True)), (2, ("esquerdo", False)),
                                         (4, ("direito", True)), (8, ("direito", False))):
@@ -194,8 +199,12 @@ def game(fps, hitches, locks, output):
             user32.DispatchMessageW(ctypes.byref(message))
         down = {name for vk, name in controls.items() if user32.GetAsyncKeyState(vk) & 0x8000}
         user32.GetCursorPos(ctypes.byref(cursor))
+        if camera == "cursor" and (cursor.x, cursor.y) != CENTER:
+            if seen.frames:  # antes do primeiro quadro, o cursor estava em qualquer lugar
+                changes.append(("giro", (cursor.x - CENTER[0], cursor.y - CENTER[1])))
+            user32.SetCursorPos(*CENTER)
         seen.frame(time.perf_counter(), changes, down, (cursor.x, cursor.y))
-        if locks:
+        if camera == "prende":
             if "direito" not in seen.held["fila"]:
                 anchor = None
             elif anchor is None:

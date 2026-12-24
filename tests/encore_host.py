@@ -1,6 +1,9 @@
 """O Encore de verdade (Controller, janela, hub e player) em processo próprio, para test_windows_game.py.
 
-    encore_host.py PASTA SAIDA.json [ocupada]
+    encore_host.py PASTA SAIDA.json [contador | ocupada]
+contador: janela aberta e o número de voltas redesenhado 10 vezes por segundo, como num macro curto.
+ocupada: janela aberta e inteira refeita 30 vezes por segundo, com 20 perfis. O app não faz isso
+sozinho durante a repetição; é o pior caso, para a interface nunca atrasar o macro.
 Comandos: play, record (começa e para), cpu, quit. Os três primeiros respondem uma linha.
 """
 
@@ -29,10 +32,25 @@ from fake_game import TAG
 
 
 def accept_tagged_input():
-    """Tira a marca de "injetado" só da entrada do teste, antes de o pynput a ler.
+    """Tira a marca de "injetado" só da entrada do teste, antes de o app a ler.
 
-    O resto do caminho (gancho do Windows, filtro do hub, gravador) é o do app, sem mudança.
+    O resto do caminho (captura do Windows, filtro do hub, gravador) é o do app, sem mudança.
     """
+    if hasattr(InputHub, "_on_raw_key"):  # captura própria: hook de mouse e Raw Input
+        on_hook, on_raw_key = InputHub._on_hook, InputHub._on_raw_key
+
+        def hooked(self, message, data):
+            if data.dwExtraInfo == TAG:
+                data.flags &= ~0x03
+            on_hook(self, message, data)
+
+        def raw_key(self, packet):
+            if packet.extra_info == TAG:
+                packet.header.device = 1
+            on_raw_key(self, packet)
+
+        InputHub._on_hook, InputHub._on_raw_key = hooked, raw_key
+        return
     from pynput import keyboard, mouse
     from pynput._util.win32 import ListenerMixin
 
@@ -91,8 +109,9 @@ def main():
     window.move(0, 0)
     controller.start()
 
-    refresh = QTimer(interval=33)
-    refresh.timeout.connect(controller.changed)
+    busy = options == ["ocupada"]
+    refresh = QTimer(interval=33 if busy else 100)
+    refresh.timeout.connect(controller.changed if busy else controller.cycle_changed)
     if options:
         window.set_expanded(True)
         refresh.start()
