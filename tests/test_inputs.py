@@ -454,3 +454,73 @@ def test_windows_mouse_click_sequence(monkeypatch, needs_correction):
         call.send(*nudge),
         call.SetThreadDpiAwarenessContext(-1),
     ]
+
+
+def test_windows_locked_cursor_is_never_repositioned(monkeypatch):
+    api = Mock()
+    api.SetThreadDpiAwarenessContext.return_value = 0
+    monkeypatch.setattr(inputs, "_WINDOWS", True)
+    monkeypatch.setattr(inputs, "_user32", api, raising=False)
+    monkeypatch.setattr(inputs, "_windows_cursor_position", lambda: (90, 90))
+    monkeypatch.setattr(inputs, "_send_mouse", api.send)
+    monkeypatch.setattr(inputs, "sleep", Mock())
+    monkeypatch.setattr(inputs.keyboard, "Controller", Mock())
+    monkeypatch.setattr(inputs.mouse, "Controller", Mock())
+    monkeypatch.setattr(inputs.mouse, "Button", Enum("Button", {"left": (4, 2, 0)}))
+    output = inputs.Output()
+    output.send(Event(0, "relative", dx=700, dy=-3))
+    output.send(Event(0, "button", x=5, y=5, button="left", pressed=True), relative=True)
+    output.send(Event(0, "button", x=5, y=5, button="left"), relative=True)
+    output.send(Event(0, "scroll", x=5, y=5, dy=1), relative=True)
+
+    packets = [packet for sent in api.send.call_args_list for packet in sent.args]
+    assert packets[0] == (0x2001, 700, -3, 0)
+    assert not any(flags & 0x8000 for flags, *_ in packets)
+    assert sum(dx for _, dx, _, _ in packets[1:]) == 0
+    api.SetCursorPos.assert_not_called()
+
+
+def test_tracked_move_reports_jump_but_not_screen_border(hub, monkeypatch):
+    listener, events, _ = hub
+    api = Mock()
+    api.SetThreadDpiAwarenessContext.return_value = 0
+    cursor = Mock(side_effect=[(0, 0), (50, 50), (99, 60)])
+    monkeypatch.setattr(inputs, "_user32", api, raising=False)
+    monkeypatch.setattr(inputs, "_windows_cursor_position", cursor)
+    monkeypatch.setattr(inputs, "_windows_clip", lambda: (0, 0, 100, 100))
+    monkeypatch.setattr(inputs, "_windows_off_screen", lambda position: False)
+    listener._raw = Mock()
+
+    def move(x, y, flags=0):
+        data = SimpleNamespace(pt=SimpleNamespace(x=x, y=y), flags=flags)
+        assert listener._win_mouse_filter(0x0200, data) is False
+
+    move(3, 4)
+    move(1, 1, flags=1)
+    move(120, 60)
+    move(130, 61)
+    assert events == [
+        Event(0, "move", x=3, y=4, dx=3, dy=4),
+        Event(0, "move", x=120, y=60, dx=70, dy=10),
+        Event(0, "move", x=130, y=61, dx=10, dy=1),
+    ]
+
+
+def test_raw_packets_filter_absolute_empty_and_injected(hub, monkeypatch):
+    listener, events, _ = hub
+    clip = [(0, 0, 1920, 1080)]
+    monkeypatch.setattr(inputs, "_windows_clip", lambda: clip[0])
+
+    def raw(dx, dy, flags=0, device=1):
+        listener._on_raw(SimpleNamespace(
+            dx=dx, dy=dy, flags=flags, header=SimpleNamespace(device=device)))
+
+    raw(5, 5, flags=1)
+    raw(0, 0)
+    raw(1, 2, device=None)  # touchpad de precisão
+    listener._injected_move = True
+    raw(7, 7, device=None)
+    clip[0] = (10, 20, 11, 21)
+    raw(3, -4, flags=8)
+    assert events == [Event(0, "relative", dx=1, dy=2),
+                      Event(0, "relative", x=10, y=20, dx=3, dy=-4, pressed=True)]

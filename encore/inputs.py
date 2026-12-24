@@ -2,7 +2,7 @@
 
 import sys
 from ctypes import c_short
-from threading import Lock, current_thread
+from threading import Event as Signal, Lock, Thread, current_thread
 from time import sleep
 
 from pynput import keyboard, mouse
@@ -13,7 +13,7 @@ from .model import Event, MODIFIER_KEYS
 
 _WINDOWS = sys.platform == "win32"
 if _WINDOWS:
-    from ctypes import POINTER, byref, c_int, c_void_p, sizeof, windll, wintypes
+    from ctypes import POINTER, Structure, WinDLL, byref, c_int, c_void_p, sizeof, windll, wintypes
 
     from pynput._util.win32 import INPUT, INPUT_union, KEYBDINPUT, MOUSEINPUT, MapVirtualKey, SendInput
 
@@ -30,6 +30,42 @@ if _WINDOWS:
     _user32.GetAsyncKeyState.restype = c_short
     MapVirtualKey.restype = wintypes.UINT
     SendInput.restype = wintypes.UINT
+
+    class _RawDevice(Structure):
+        _fields_ = [("page", wintypes.USHORT), ("usage", wintypes.USHORT),
+                    ("flags", wintypes.DWORD), ("target", wintypes.HWND)]
+
+    class _RawHeader(Structure):
+        _fields_ = [("type", wintypes.DWORD), ("size", wintypes.DWORD),
+                    ("device", wintypes.HANDLE), ("param", wintypes.WPARAM)]
+
+    class _RawPacket(Structure):
+        _fields_ = [("header", _RawHeader), ("flags", wintypes.USHORT),
+                    ("buttons", wintypes.ULONG), ("raw_buttons", wintypes.ULONG),
+                    ("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("extra_info", wintypes.ULONG)]
+
+    # Instância própria: os argtypes de windll.user32 são compartilhados com o pynput.
+    _raw32 = WinDLL("user32")
+    _raw32.CreateWindowExW.argtypes = (
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        c_int, c_int, c_int, c_int, wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, c_void_p)
+    _raw32.CreateWindowExW.restype = wintypes.HWND
+    _raw32.DestroyWindow.argtypes = (wintypes.HWND,)
+    _raw32.RegisterRawInputDevices.argtypes = (POINTER(_RawDevice), wintypes.UINT, wintypes.UINT)
+    _raw32.RegisterRawInputDevices.restype = wintypes.BOOL
+    _raw32.GetRawInputData.argtypes = (
+        wintypes.HANDLE, wintypes.UINT, c_void_p, POINTER(wintypes.UINT), wintypes.UINT)
+    _raw32.GetRawInputData.restype = wintypes.UINT
+    _raw32.GetMessageW.argtypes = (POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
+    _raw32.PeekMessageW.argtypes = (*_raw32.GetMessageW.argtypes, wintypes.UINT)
+    _raw32.DispatchMessageW.argtypes = (POINTER(wintypes.MSG),)
+    _raw32.DispatchMessageW.restype = wintypes.LPARAM
+    _raw32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+    _raw32.GetClipCursor.argtypes = (POINTER(wintypes.RECT),)
+    _raw32.GetClipCursor.restype = wintypes.BOOL
+    _raw32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
+    _raw32.MonitorFromPoint.restype = wintypes.HMONITOR
 
 _BUTTONS = {"left", "right", "middle", "x1", "x2"}
 
@@ -90,6 +126,82 @@ def _windows_move(position):
     # MOVE | ABSOLUTE | VIRTUALDESK
     _send_mouse((0xC001, _absolute_axis(x, left, width), _absolute_axis(y, top, height), 0))
     _ensure_cursor_pixel(position)
+
+
+def _windows_clip():
+    rect = wintypes.RECT()
+    if _raw32.GetClipCursor(byref(rect)):
+        return rect.left, rect.top, rect.right, rect.bottom
+
+
+def _windows_off_screen(position):
+    return not _raw32.MonitorFromPoint(wintypes.POINT(*position), 0)
+
+
+def _tiny(clip):
+    return clip is not None and clip[2] - clip[0] <= 8 and clip[3] - clip[1] <= 8
+
+
+def _stopped_by_border(target, cursor):
+    """O cursor não chegou ao destino por causa da borda da tela ou da área do ClipCursor."""
+    clip = _windows_clip()
+    if clip is not None and not _tiny(clip):
+        left, top, right, bottom = clip
+        if cursor == (max(left, min(right - 1, target[0])), max(top, min(bottom - 1, target[1]))):
+            return True
+    return _windows_off_screen(target)
+
+
+class _RawMouse:
+    """Entrega o movimento físico (WM_INPUT) em uma thread com janela só de mensagens."""
+
+    def __init__(self, on_packet):
+        self._on_packet = on_packet
+        self._ready = Signal()
+        self._registered = False
+        self._thread = Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self._thread.start()
+        self._ready.wait()
+        return self._registered
+
+    def stop(self):
+        _raw32.PostThreadMessageW(self._thread.native_id, 0x0012, 0, 0)  # WM_QUIT
+        self._thread.join()
+
+    def _run(self):
+        window = None
+        try:
+            _user32.SetThreadDpiAwarenessContext(-3)  # PER_MONITOR_AWARE
+            window = _raw32.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, -3, None, None, None)
+            # RIDEV_INPUTSINK recebe mesmo com o jogo em primeiro plano.
+            self._registered = bool(window and _raw32.RegisterRawInputDevices(
+                byref(_RawDevice(1, 2, 0x100, window)), 1, sizeof(_RawDevice)))
+            self._ready.set()
+            if self._registered:
+                message = wintypes.MSG()
+                while _raw32.GetMessageW(byref(message), None, 0, 0) > 0:
+                    self._handle(message)
+                # O WM_QUIT passa na frente do que ainda estava na fila.
+                while _raw32.PeekMessageW(byref(message), window, 0x00FF, 0x00FF, 1):
+                    self._handle(message)
+        finally:
+            if self._registered:
+                _raw32.RegisterRawInputDevices(byref(_RawDevice(1, 2, 1, None)), 1, sizeof(_RawDevice))
+            if window:
+                _raw32.DestroyWindow(window)
+            self._ready.set()
+
+    def _handle(self, message):
+        if message.message == 0x00FF:  # WM_INPUT
+            packet = _RawPacket()
+            size = wintypes.UINT(sizeof(packet))
+            read = _raw32.GetRawInputData(
+                message.lParam, 0x10000003, byref(packet), byref(size), sizeof(_RawHeader))
+            if read == sizeof(packet) and packet.header.type == 0:
+                self._on_packet(packet)
+        _raw32.DispatchMessageW(byref(message))
 
 
 # MOVE | MOVE_NOCOALESCE preserva os dois movimentos consecutivos.
@@ -200,6 +312,9 @@ class InputHub:
         self._capture = None
         self._scroll_remainder = [0, 0]
         self._listeners = ()
+        self._raw = None
+        self._last_move = None
+        self._injected_move = False
 
     def start(self):
         if self._listeners:
@@ -216,7 +331,23 @@ class InputHub:
             item.start()
             item.wait()
 
+    def start_motion(self):
+        """Passa a informar também o movimento relativo, enquanto grava."""
+        if not _WINDOWS or self._raw is not None:
+            return
+        self._last_move = None
+        self._injected_move = False
+        raw = _RawMouse(self._on_raw)
+        if raw.start():
+            self._raw = raw
+
+    def stop_motion(self):
+        raw, self._raw = self._raw, None
+        if raw is not None:
+            raw.stop()
+
     def stop(self):
+        self.stop_motion()
         listeners, self._listeners = self._listeners, ()
         for listener in listeners:
             listener.stop()
@@ -252,7 +383,40 @@ class InputHub:
             self._handle_key(name, token, message in (0x100, 0x104), data.vkCode)
         return False
 
+    def _on_raw(self, packet):
+        # O Raw Input não passa pela velocidade nem pela aceleração do ponteiro.
+        if packet.flags & 1 or not (packet.dx or packet.dy):
+            return
+        # Movimento injetado vem sem dispositivo, mas touchpad de precisão também pode vir.
+        if not packet.header.device and self._injected_move:
+            return
+        clip = _windows_clip()
+        x, y = clip[:2] if clip else (0, 0)
+        self._on_event(Event(0, "relative", x=x, y=y, dx=packet.dx, dy=packet.dy, pressed=_tiny(clip)))
+
+    def _track_move(self, data):
+        self._injected_move = bool(data.flags & 0x03)
+        if self._injected_move:
+            return
+        # O hook roda antes de o cursor andar: aqui ele ainda está na posição anterior.
+        previous = _user32.SetThreadDpiAwarenessContext(-3)
+        try:
+            target = (data.pt.x, data.pt.y)
+            cursor = _windows_cursor_position() or target
+            last = self._last_move
+            if last is not None and cursor != last and _stopped_by_border(last, cursor):
+                cursor = last
+        finally:
+            if previous:
+                _user32.SetThreadDpiAwarenessContext(previous)
+        self._last_move = target
+        self._on_event(Event(0, "move", x=target[0], y=target[1],
+                             dx=target[0] - cursor[0], dy=target[1] - cursor[1]))
+
     def _win_mouse_filter(self, message, data):
+        if message == 0x0200 and self._raw is not None:
+            self._track_move(data)
+            return False
         if message not in (0x020A, 0x020E):
             return True
         if not data.flags & 0x03:
@@ -340,7 +504,8 @@ class Output:
         self._keyboard = keyboard.Controller()
         self._mouse = mouse.Controller()
 
-    def send(self, event: Event):
+    def send(self, event: Event, relative=False):
+        """`relative`: o jogo prendeu o cursor, então clique e rolagem não o reposicionam."""
         if event.kind == "key":
             if _WINDOWS:
                 key = _windows_output_key(event.key)
@@ -359,13 +524,16 @@ class Output:
             # inclusive quando o processo não foi inicializado pelo Qt.
             previous = _user32.SetThreadDpiAwarenessContext(-3)  # PER_MONITOR_AWARE
             try:
-                self._send_windows_mouse(event)
+                self._send_windows_mouse(event, relative)
             finally:
                 if previous:
                     _user32.SetThreadDpiAwarenessContext(previous)
             return
+        if event.kind == "relative":
+            self._mouse.move(event.dx, event.dy)
+            return
         position = (event.x, event.y)
-        if event.kind == "move" or self._mouse.position != position:
+        if event.kind == "move" or not relative and self._mouse.position != position:
             self._mouse.position = position
         if event.kind == "button":
             action = self._mouse.press if event.pressed else self._mouse.release
@@ -373,9 +541,12 @@ class Output:
         elif event.kind == "scroll":
             self._mouse.scroll(event.dx, event.dy)
 
-    def _send_windows_mouse(self, event):
+    def _send_windows_mouse(self, event, relative):
+        if event.kind == "relative":
+            _send_mouse((0x2001, event.dx, event.dy, 0))  # MOVE | MOVE_NOCOALESCE
+            return
         position = (event.x, event.y)
-        moved = event.kind == "move" or _windows_cursor_position() != position
+        moved = event.kind == "move" or not relative and _windows_cursor_position() != position
         if moved:
             _windows_move(position)
         if event.kind == "button":
@@ -383,11 +554,13 @@ class Output:
                 sleep(0.015)
             if event.pressed:
                 _send_mouse(*_MOUSE_NUDGE)
-                _ensure_cursor_pixel(position)
+                if not relative:
+                    _ensure_cursor_pixel(position)
             released, pressed, data = mouse.Button[event.button].value
             _send_mouse((pressed if event.pressed else released, 0, 0, data))
             sleep(0.005)
             _send_mouse(*_MOUSE_NUDGE)
-            _ensure_cursor_pixel(position)
+            if not relative:
+                _ensure_cursor_pixel(position)
         elif event.kind == "scroll":
             self._mouse.scroll(event.dx, event.dy)

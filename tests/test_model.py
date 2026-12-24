@@ -108,3 +108,15 @@ def test_start_profile_reference_validation():
     for invalid in (None, 123, "../perfil", profile.id):
         with pytest.raises(ValueError):
             profile_from_dict(dict(data, start_profile_id=invalid))
+
+
+def test_relative_event_accepts_large_turns_and_rejects_overflow():
+    profile = sample()
+    event = Event(0, "relative", dx=-(2**31), dy=5000)
+    profile.events = [event]
+    data = to_dict(profile)
+    assert profile_from_dict(data).events == [event]
+    for value in (2**31, 1.5, True):
+        data["events"] = [dict(to_dict(event), dx=value)]
+        with pytest.raises(ValueError):
+            profile_from_dict(data)

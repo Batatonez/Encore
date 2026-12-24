@@ -135,11 +135,14 @@ def _event(value: Any) -> Event:
     button, key = _text(d["button"], "Botão"), _text(d["key"], "Tecla")
     if type(d["pressed"]) is not bool:
         _fail("Estado de tecla inválido")
-    if t < 0 or kind not in ("move", "button", "scroll", "key", "wait"):
+    if t < 0 or kind not in ("move", "button", "relative", "scroll", "key", "wait"):
         _fail("Evento inválido")
     if not (-2**31 <= x < 2**31 and -2**31 <= y < 2**31):
         _fail("Posição fora do limite")
-    if not (-1000 <= dx <= 1000 and -1000 <= dy <= 1000):
+    if kind == "relative":
+        if not (-2**31 <= dx < 2**31 and -2**31 <= dy < 2**31):
+            _fail("Movimento fora do limite")
+    elif not (-1000 <= dx <= 1000 and -1000 <= dy <= 1000):
         _fail("Rolagem fora do limite")
     if key and key not in _KEY_NAMES:
         if not re.fullmatch(r"vk:(?:[0-9]{1,3}|57357)", key) or not (
