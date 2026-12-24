@@ -25,3 +25,4 @@ Entradas curtas e datadas (AAAA-MM-DD), a mais recente no fim. Atualize quando u
 - 2026-12-24: usuário escolheu a logo 3 (três traços em degrau). Na revisão do ícone, o orquestrador viu que ela lembra as runas da SS e não publicou. Alternativas enviadas: 4 variações dela e a logo 1 (Dobra). Aguardando a escolha.
 - 2026-12-24: usuário viu a comparação da logo 3 com o símbolo da SS e decidiu manter a logo 3. Decisão tomada: não reabrir o assunto sem ele pedir.
 - 2026-12-24: usuário pediu a opção "Ao iniciar": uma parte que roda uma vez quando a repetição começa (exemplo: teleportar) e não se repete. Decisão do orquestrador: por perfil, escolhendo outro perfil já gravado. Pronto na `v1`.
+- 2026-12-24: usuário relatou que o macro não vira a câmera no shift lock do Roblox. Causa provável: o jogo prende o mouse e o Encore só grava posição absoluta. Correção (movimento relativo por Raw Input) em andamento na `task/020`; macros com câmera terão de ser regravados.
