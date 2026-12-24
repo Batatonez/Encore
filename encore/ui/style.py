@@ -40,6 +40,21 @@ _ICONS = {
     "export": '<path d="M10 12V3.500M6.5 7L10 3.5 13.5 7M4 12.500V16h12v-3.5"/>',
     "alert": '<circle cx="10" cy="10" r="7" fill="C"/>'
              f'<path stroke="{BG}" d="M10 6.500v4.200M10 13.200v.3"/>',
+    "back": '<path d="M12 5.500L7.5 10l4.5 4.500"/>',
+    "undo": '<path d="M7.5 4.500L4 8l3.5 3.500M4 8h7.500a4 4 0 0 1 0 8H8"/>',
+    "list": '<path d="M8 5.500h8M8 10h8M8 14.500h8M4 5.500h.8M4 10h.8M4 14.500h.8"/>',
+    "clock": '<circle cx="10" cy="10" r="6.5"/><path d="M10 6.500V10l2.5 1.500"/>',
+    "key": '<rect x="3.5" y="3.5" width="13" height="13" rx="3"/><path d="M7.5 13h5"/>',
+    "move": '<path d="M5 3.500l10.5 4.800-4.500 1.700-1.700 4.500z"/>',
+    "drag": '<path d="M9 8l7 3-3 1.200L11.800 15zM3.500 3.500h4M3.500 3.500v4M3.500 3.500L7 7"/>',
+    "turn": '<path d="M15.500 7A6.500 6.500 0 1 0 16.500 10.500M15.800 3.500V7h-3.500"/>',
+    "mouse_left": '<rect x="5.5" y="3" width="9" height="14" rx="4.5"/>'
+                  '<path d="M10 3v5.500H5.500V7.500A4.500 4.500 0 0 1 10 3z" fill="C"/>',
+    "mouse_right": '<rect x="5.5" y="3" width="9" height="14" rx="4.5"/>'
+                  '<path d="M10 3v5.500h4.500V7.500A4.500 4.500 0 0 0 10 3z" fill="C"/>',
+    "mouse_middle": '<rect x="5.5" y="3" width="9" height="14" rx="4.5"/><path d="M10 6v3"/>',
+    "wheel_up": '<path d="M10 16V4.500M5.500 9L10 4.500 14.500 9"/>',
+    "wheel_down": '<path d="M10 4v11.500M5.500 11l4.500 4.500 4.500-4.500"/>',
     "info": '<circle cx="10" cy="10" r="6.5"/><path d="M10 9.300v4.200M10 6.500v.3"/>',
 }
 
@@ -162,6 +177,10 @@ QAbstractSpinBox {{
     selection-background-color: {ACCENT}; selection-color: {BG};
 }}
 
+QAbstractSpinBox#waitField {{
+    background: {RAISED}; border: 1px solid {ACCENT}; border-radius: 6px;
+}}
+
 QLineEdit {{
     background: {RAISED}; border: 1px solid {LINE}; border-radius: 8px; padding: 0 8px;
     min-height: 30px; selection-background-color: {ACCENT}; selection-color: {BG};
@@ -173,7 +192,7 @@ QLineEdit:focus, QLineEdit#profileName:focus {{
 }}
 
 QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; }}
-QListWidget {{ background: transparent; border: none; outline: none; }}
+QListView {{ background: transparent; border: none; outline: none; }}
 QScrollBar:vertical {{ background: transparent; width: 8px; margin: 0; }}
 QScrollBar::handle:vertical {{ background: {BORDER}; border-radius: 3px; min-height: 24px; margin: 0 1px; }}
 QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{

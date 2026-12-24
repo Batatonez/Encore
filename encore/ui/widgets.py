@@ -34,6 +34,13 @@ def tip(text: str) -> str:
     return f"<qt>{escape(text)}</qt>" if text else ""
 
 
+def line(vertical: bool = False) -> QFrame:
+    result = QFrame()
+    result.setStyleSheet(f"background: {style.LINE};")
+    result.setFixedWidth(1) if vertical else result.setFixedHeight(1)
+    return result
+
+
 def label(text: str = "", role: str = "", size: int = 13) -> QLabel:
     result = QLabel(text)
     result.setTextFormat(Qt.TextFormat.PlainText)

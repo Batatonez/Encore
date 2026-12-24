@@ -606,6 +606,11 @@ class Controller(QObject):
         self._save_soon(self.current)
         self.changed.emit()
 
+    def set_events(self, profile: Profile, events: list[Event]) -> None:
+        profile.events = events
+        self._save_soon(profile)
+        self.changed.emit()
+
     def set_playback(self, **values) -> None:
         playback: Playback = self.current.playback
         self.current.playback = replace(playback, **values)
