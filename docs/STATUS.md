@@ -13,7 +13,7 @@ Memória entre sessões. Uma sessão nova lê este arquivo e o `MEMORY.md` antes
 
 ## Próximo passo
 
-- Usuário testar no jogo a opção "Ao iniciar" (pronta na `v1`) e confirmar a correção do clique no Roblox; depois, merge da `v1` na `main`.
+- Usuário testar no Roblox: opção "Ao iniciar", clique e câmera no shift lock (tudo na `v1`; macros com câmera precisam ser regravados); depois, merge da `v1` na `main`.
 
 ## Pendências
 
@@ -22,3 +22,4 @@ Memória entre sessões. Uma sessão nova lê este arquivo e o `MEMORY.md` antes
 - Num container Linux novo, `test_ui.py` precisa das bibliotecas do Qt (libEGL, libGL, libxcb) e de `QT_QPA_PLATFORM=offscreen`. O app não roda de verdade no Linux.
 - Limitações aceitas na v1: importar arquivo enorme congela a janela durante a leitura; com janela de administrador em foco, nem macro nem atalhos funcionam se o Encore não for administrador; entrada injetada por outros programas (AutoHotkey, acesso remoto) é ignorada; a posição da janela não é lembrada.
 - Ideias para a v2: editor de ações, coordenada relativa à janela, esperar uma cor, agendar e encadear macros.
+- Limites conhecidos da câmera: um travamento do jogo acima de 0,25 s no meio do giro pode gravar um pedaço como posição; a ordem entre giro e clique pode variar em milissegundos se a thread de WM_INPUT atrasar.
