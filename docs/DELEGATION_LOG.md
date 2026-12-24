@@ -38,3 +38,5 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 | 2026-12-24 | Paleta preto e branco no app | 2 | Opus | ok |
 | 2026-12-24 | 10 símbolos abstratos (5 por modelo) | 2 | Opus, `gpt-6.2-sol` | aguardando escolha |
 | 2026-12-24 | Julgar os 10 símbolos | 2 | `gpt-6.3-astra` | ok |
+| 2026-12-24 | Aplicar a logo 3 no app e no ícone | 2 | `gpt-6.2-sol` | não publicada (lembra runas da SS) |
+| 2026-12-24 | 4 variações da logo 3 | 2 | `gpt-6.2-sol` | aguardando escolha |

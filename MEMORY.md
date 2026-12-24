@@ -22,3 +22,4 @@ Entradas curtas e datadas (AAAA-MM-DD), a mais recente no fim. Atualize quando u
 - 2026-12-24: usuário não gostou das 5 logos nem da paleta grafite, âmbar e vermelho. Recebeu 5 identidades novas (Cobrinha, Fliperama, Arara, Sapo, Bloco) para escolher.
 - 2026-12-24: teste do usuário no Blox Fruits (Roblox): o clique só fazia efeito uns 4 s depois. Hipótese: o jogo só processa o clique quando o mouse se mexe. Correção: 1 px e volta em cada clique. Falta o usuário confirmar no jogo.
 - 2026-12-24: usuário recusou as 5 identidades: não quer animais nem fundo colorido. Escolheu preto e branco (vermelho só no gravar) e logo de símbolo abstrato.
+- 2026-12-24: usuário escolheu a logo 3 (três traços em degrau). Na revisão do ícone, o orquestrador viu que ela lembra as runas da SS e não publicou. Alternativas enviadas: 4 variações dela e a logo 1 (Dobra). Aguardando a escolha.
