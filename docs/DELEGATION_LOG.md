@@ -45,3 +45,5 @@ Modelos OpenAI testados no Passo 0 (`codex exec --ephemeral -m <modelo> "Respond
 | 2026-12-24 | Câmera com mouse preso (Raw Input) | 3 | Opus | refeito duas vezes (revisão e teste no Windows) |
 | 2026-12-24 | Revisão da câmera | 3 | `gpt-6.2-sol` | ok, 5 achados, 4 corrigidos |
 | 2026-12-24 | Ajustes finais da câmera | 1 | `gpt-6-luna` | ok |
+| 2026-12-24 | Macro pulava etapas com PC ocupado | 3 | Opus | ok |
+| 2026-12-24 | Reduzir o exe (41 para 26 MB) | 2 | `gpt-6.2-sol` | ok |

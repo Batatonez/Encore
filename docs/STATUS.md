@@ -21,5 +21,6 @@ Memória entre sessões. Uma sessão nova lê este arquivo e o `MEMORY.md` antes
 - O build no GitHub Actions testa entrada real e abre o exe no Windows. Só no PC do usuário: jogos, touchpad, escala 125%/150%, vários monitores, AltGr.
 - Num container Linux novo, `test_ui.py` precisa das bibliotecas do Qt (libEGL, libGL, libxcb) e de `QT_QPA_PLATFORM=offscreen`. O app não roda de verdade no Linux.
 - Limitações aceitas na v1: importar arquivo enorme congela a janela durante a leitura; com janela de administrador em foco, nem macro nem atalhos funcionam se o Encore não for administrador; entrada injetada por outros programas (AutoHotkey, acesso remoto) é ignorada; a posição da janela não é lembrada.
-- Ideias para a v2: editor de ações, coordenada relativa à janela, esperar uma cor, agendar e encadear macros.
+- Próximas funções, pedidas pelo usuário: editor de ações (bem simples) e sequência de perfis. Recusadas: seguir a janela, anti-AFK, esperar uma cor.
+- App sem logo na barra de tarefas do Windows: em investigação.
 - Limites conhecidos da câmera: um travamento do jogo acima de 0,25 s no meio do giro pode gravar um pedaço como posição; a ordem entre giro e clique pode variar em milissegundos se a thread de WM_INPUT atrasar.
